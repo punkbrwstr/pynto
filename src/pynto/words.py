@@ -794,6 +794,37 @@ class DivideByLast(Word):
 
 
 @dataclass(kw_only=True, eq=False)
+class SubtractLastColumn(DivideByLastColumn):
+    def operate(self) -> None:
+        np.subtract(
+            self.input_values[:, :-1],
+            self.input_values[:, -1:],
+            out=self.group_values,
+        )
+
+
+class SubtractLast(Word):
+    def __init__(self, name: str, vocab: Vocabulary):
+        super().__init__(name, vocab, slice(None))
+
+    def operate(self, stack: list[Column]) -> None:
+        if len(stack) < 2:
+            raise ValueError('sub_last requires at least one column and a subtrahend')
+        inputs = stack[:]
+        stack.clear()
+        group = GroupShared()
+        for index, input_column in enumerate(inputs[:-1]):
+            column = SubtractLastColumn(
+                header=input_column.header,
+                group=group,
+                name=self.name,
+            )
+            if index == 0:
+                column.shared.open_inputs.extend(inputs)
+            stack.append(column)
+
+
+@dataclass(kw_only=True, eq=False)
 class RollingColumn(Column):
     operation: Callable[[np.ndarray, int], np.ndarray]
     window: int

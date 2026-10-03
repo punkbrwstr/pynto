@@ -223,6 +223,7 @@ pynto has built-in database functionality that lets you save DataFrames and Seri
 | abs | Absolute value |  | [-1:] |
 | dec | Decrement |  | [-1:] |
 | div_last | Divides all columns by the final column |  | [:] |
+| sub_last | Subtracts the final column from all preceding columns |  | [:] |
 | exp | Exponential |  | [-1:] |
 | expm1 | Exponential minus one |  | [-1:] |
 | inc | Increment |  | [-1:] |

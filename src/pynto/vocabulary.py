@@ -41,6 +41,7 @@ from .words import (
     Constant,
     ConstantRange,
     DivideByLast,
+    SubtractLast,
     Daycount,
     FFill,
     Fill,
@@ -605,6 +606,11 @@ vocab['div_last'] = (
     cat,
     'Divides all columns by the final column',
     DivideByLast,
+)
+vocab['sub_last'] = (
+    cat,
+    'Subtracts the final column from all preceding columns',
+    SubtractLast,
 )
 vocab['inc'] = (
     cat,

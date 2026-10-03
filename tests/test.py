@@ -471,6 +471,31 @@ class TestOperators(unittest.TestCase):
 
         np.testing.assert_allclose(result, [[0.25, 0.5]])
 
+    def test_sub_last_subtracts_final_column_and_preserves_headers(self):
+        df = pd.DataFrame(
+            [[1.0, 2.0, 4.0], [np.nan, 5.0, 2.0], [3.0, 6.0, np.nan]],
+            index=pt.periods.Periodicity.B[:3].to_index(),
+            columns=['one', 'two', 'last'],
+        )
+
+        result = (pt.from_pandas(df) + pt.sub_last).rows[:]
+
+        self.assertEqual(result.columns.tolist(), ['one', 'two'])
+        np.testing.assert_allclose(
+            result.to_numpy(),
+            [[-3.0, -2.0], [np.nan, 3.0], [np.nan, np.nan]],
+            equal_nan=True,
+        )
+
+    def test_sub_last_requires_two_columns(self):
+        with self.assertRaisesRegex(ValueError, 'sub_last requires'):
+            (pt.c(1) + pt.sub_last).values[0]
+
+    def test_sub_last_respects_column_selection(self):
+        result = (pt.c(10) + pt.c(3) + pt.c(2) + pt.sub_last.cols[1:]).values[0]
+
+        np.testing.assert_allclose(result, [[10.0, 1.0]])
+
     def test_coalesce_returns_first_non_nan_value_per_row(self):
         df = pd.DataFrame(
             [
