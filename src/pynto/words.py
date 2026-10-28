@@ -446,6 +446,12 @@ class Resample(Word):
 class PeriodicityColumn(Column):
     periodicity: Periodicity
 
+    def get_bounds(self) -> tuple[datetime.date, datetime.date, Periodicity] | None:
+        bounds = super().get_bounds()
+        if bounds is None:
+            return None
+        return bounds[0], bounds[1], self.periodicity
+
     def set_input_range(self, inputs: list[Column]) -> None:
         assert self.range_ is not None
         inputs[0].set_range(self.range_.change_periodicity(self.periodicity))
@@ -453,6 +459,12 @@ class PeriodicityColumn(Column):
     def operate(self) -> None:
         assert self.range_ is not None
         assert self.inputs[0].range_ is not None
+        if (
+            self.range_ == self.inputs[0].range_
+            and self.inputs[0].resampler is ResampleMethod.LAST
+        ):
+            self.values[:] = self.inputs[0].values
+            return
         self.values[:] = np.nan
         resample(
             self.range_,
@@ -487,6 +499,13 @@ class SetPeriodicity(Word):
 class StartColumn(Column):
     start: datelike | int
     offset: int | None = None
+
+    def get_bounds(self) -> tuple[datetime.date, datetime.date, Periodicity] | None:
+        bounds = super().get_bounds()
+        if bounds is None or isinstance(self.start, int):
+            return bounds
+        start = bounds[2][self.start]
+        return start[-1], bounds[1], bounds[2]
 
     def set_input_range(self, inputs: list[Column]) -> None:
         assert self.range_ is not None

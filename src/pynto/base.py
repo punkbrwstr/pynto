@@ -132,7 +132,19 @@ class Column:
         pass
 
     def get_bounds(self) -> tuple[datetime.date, datetime.date, Periodicity] | None:
-        return None
+        bounds = None
+        for col in reversed(self.shared.open_inputs):
+            upstream = col.get_bounds()
+            if upstream is not None:
+                if bounds is None:
+                    bounds = upstream
+                else:
+                    bounds = (
+                        min(bounds[0], upstream[0]),
+                        max(bounds[1], upstream[1]),
+                        upstream[2],
+                    )
+        return bounds
 
     def compute(self) -> None:
         assert self.range_ is not None
@@ -524,6 +536,28 @@ def resample(
     from_values: np.ndarray,
     method: ResampleMethod,
 ) -> None:
+    if (
+        method is ResampleMethod.LAST
+        and to_range.periodicity.annualization_factor
+        > from_range.periodicity.annualization_factor
+    ):
+        if not from_range or not to_range:
+            return
+        # The next source period bounds the final observation's carry-forward.
+        source_dates = np.fromiter(
+            (period[-1].toordinal() for period in from_range.expand()),
+            dtype=np.int64,
+            count=len(from_range) + 1,
+        )
+        target_dates = np.fromiter(
+            (period[-1].toordinal() for period in to_range),
+            dtype=np.int64,
+            count=len(to_range),
+        )
+        positions = np.searchsorted(source_dates, target_dates, side='right') - 1
+        valid = (positions >= 0) & (positions < len(from_values))
+        to_values[valid] = from_values[positions[valid]]
+        return
     idx, idx_input = from_range.resample_indicies(to_range, False)
     match method:
         case ResampleMethod.LAST:
@@ -579,15 +613,12 @@ class Evaluator:
         _IDs.reset()
         stack = self.word.build_stack()
         min_, max_, per = None, None, None
-        working = stack[:]
-        while working:
-            col = working.pop()
+        for col in reversed(stack):
             bounds = col.get_bounds()
             if bounds:
                 min_ = bounds[0] if min_ is None else min(min_, bounds[0])
                 max_ = bounds[1] if max_ is None else max(max_, bounds[1])
                 per = bounds[2]
-            working.extend(col.shared.open_inputs)
         if isinstance(key, Range):
             range_ = key
         elif isinstance(key, datelike) or isinstance(key, int):

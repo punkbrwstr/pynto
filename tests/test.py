@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import pandas as pd
 import numpy as np
 import pynto as pt
+from pynto.base import ResampleMethod, resample
 from pynto.connection import SQLiteConnection
 from pynto.database import INDEX, DataType, Metadata
 from pynto.message_bus import RedisMessageBus
@@ -248,6 +249,62 @@ class TestMetadata(unittest.TestCase):
 
 
 class TestRowIndexing(unittest.TestCase):
+    def test_set_periodicity_infers_monthly_rows(self):
+        frame = pd.DataFrame(
+            {'a': np.arange(12, dtype=float)},
+            index=pt.Periodicity.Q['2020-01-01':'2023-01-01'].to_index(),
+        )
+        word = pt.from_pandas(frame) + pt.set_periodicity('M') + pt.neg
+        pd.testing.assert_frame_equal(word.rows[-20:], word.rows[-20::'M'])
+        self.assertEqual(len(word.rows[-20:]), 20)
+        pd.testing.assert_frame_equal(
+            word.rows[-4::'Q'],
+            (pt.from_pandas(frame) + pt.neg).rows[-4::'Q'],
+        )
+
+    def test_outer_periodicity_override_wins(self):
+        frame = pd.DataFrame(
+            {'a': np.arange(12, dtype=float)},
+            index=pt.Periodicity.Q['2020-01-01':'2023-01-01'].to_index(),
+        )
+        word = (
+            pt.from_pandas(frame)
+            + pt.set_periodicity('Q')
+            + pt.neg
+            + pt.set_periodicity('M')
+        )
+        pd.testing.assert_frame_equal(word.rows[:], word.rows[::'M'])
+
+    def test_set_start_infers_absolute_start(self):
+        frame = get_test_data().iloc[:, :1].astype(float)
+        word = pt.from_pandas(frame) + pt.set_start('2019-01-02') + pt.neg
+        pd.testing.assert_frame_equal(word.rows[:], -frame.iloc[1:])
+        pd.testing.assert_frame_equal(word.rows[:1], -frame.iloc[1:2])
+        expected = -frame
+        expected.iloc[0] = np.nan
+        pd.testing.assert_frame_equal(
+            word.rows['2019-01-01':],
+            expected,
+        )
+
+    def test_set_start_integer_remains_relative(self):
+        frame = get_test_data().iloc[:, :1].astype(float)
+        word = pt.from_pandas(frame) + pt.set_start(1)
+        expected = frame.copy()
+        expected.iloc[0] = np.nan
+        pd.testing.assert_frame_equal(word.rows[:], expected)
+
+    def test_bounds_union_preserves_independent_branches(self):
+        frame = get_test_data().iloc[:, :1].astype(float)
+        word = (
+            (pt.from_pandas(frame) + pt.set_start('2019-01-02')).local
+            + pt.from_pandas(frame).local
+            + pt.add
+        )
+        expected = frame * 2
+        expected.iloc[0] = np.nan
+        pd.testing.assert_frame_equal(word.rows[:], expected)
+
     def test_int_index(self):
         with self.subTest('Positive index'):
             self.assertEqual(pt.r5.rows[0].shape[0], 1)
@@ -1197,6 +1254,52 @@ class MultiIndexFrameTest(DbTest):
         f.loc['2019-01-07'].shape == (5, 3)
 
 
+class TestLastUpsample(unittest.TestCase):
+    def test_quarterly_gaps_stop_carry_forward(self):
+        source_range = pt.Periodicity.Q['2024-12-31':'2025-12-31'].expand()
+        target_range = pt.Periodicity.M['2024-11-29':'2026-03-31'].expand()
+        source = np.array([2.4, 2.5, np.nan, 3.0, np.nan])[:, None]
+        original = source.copy()
+        target = np.full((len(target_range), 1), np.nan)
+
+        resample(target_range, target, source_range, source, ResampleMethod.LAST)
+
+        expected = np.array(
+            [np.nan, 2.4, 2.4, 2.4, 2.5, 2.5, 2.5]
+            + [np.nan] * 3
+            + [3.0] * 3
+            + [np.nan] * 4
+        )
+        np.testing.assert_equal(target[:, 0], expected)
+        np.testing.assert_equal(source, original)
+
+    def test_unaligned_monthly_to_weekly(self):
+        source_range = pt.Periodicity.M['2025-04-30':'2025-06-30'].expand()
+        target_range = pt.Periodicity.F['2025-05-09':'2025-07-11'].expand()
+        source = np.array([1.0, np.nan, 3.0])[:, None]
+        target = np.full((len(target_range), 1), np.nan)
+
+        resample(target_range, target, source_range, source, ResampleMethod.LAST)
+
+        expected = np.array([1.0] * 3 + [np.nan] * 5 + [3.0] * 2)
+        np.testing.assert_equal(target[:, 0], expected)
+
+    def test_stops_at_next_period_beyond_source_range(self):
+        source_range = pt.Periodicity.Q['2025-03-31':'2025-06-30']
+        target_range = pt.Periodicity.M['2025-04-30':'2025-07-31'].expand()
+        target = np.full((len(target_range), 1), np.nan)
+
+        resample(
+            target_range,
+            target,
+            source_range,
+            np.array([[2.4]]),
+            ResampleMethod.LAST,
+        )
+
+        np.testing.assert_equal(target[:, 0], [2.4, 2.4, np.nan, np.nan])
+
+
 class TestResample(DbTest):
     # resample_* methods act on saved (Redis) columns when the stored periodicity
     # differs from the requested output periodicity.
@@ -1226,6 +1329,26 @@ class TestResample(DbTest):
         # LAST fills forward: Jan 30 is NaN so the filled value is Jan 29 = 21.
         result = (pt.load(self.KEY) + pt.set_periodicity('M')).rows[0:1:'M']
         self.assertEqual(result.iloc[0, 0], 21.0)
+
+    def test_per_last_upsampling_preserves_source_gaps(self):
+        key = self.KEY + '_quarterly'
+        source_range = pt.Periodicity.Q['2024-12-31':'2025-09-30'].expand()
+        pt.db[key] = pd.Series(
+            [2.4, 2.5, np.nan, 3.0],
+            index=source_range.to_index(),
+            name='v',
+        )
+        try:
+            result = (pt.load(key) + pt.set_periodicity('M')).rows[
+                '2024-11-29':'2025-10-31'
+            ]
+            expected = pd.DataFrame(
+                {'v': [np.nan] + [2.4] * 3 + [2.5] * 3 + [np.nan] * 3 + [3.0]},
+                index=pt.Periodicity.M['2024-11-29':'2025-10-31'].to_index(),
+            )
+            pd.testing.assert_frame_equal(result, expected)
+        finally:
+            del pt.db[key]
 
     def test_per_lastnofill(self):
         # LAST_NOFILL: takes the raw value at Jan 30 = NaN (no forward fill).
