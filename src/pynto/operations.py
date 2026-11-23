@@ -202,6 +202,6 @@ def rolling_zsc(data: np.ndarray, window: int) -> np.ndarray:
     return np.divide(  # type: ignore[no-any-return]
         (data - bn.move_mean(data, window=window, axis=0, min_count=2)),
         std,
-        out=None,
+        out=np.full_like(std, np.nan),
         where=std != 0,
     )

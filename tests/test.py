@@ -941,6 +941,15 @@ class TestReverseCumulative(unittest.TestCase):
 
 
 class TestRollingSpecial(unittest.TestCase):
+    def test_rzsc_returns_nan_for_zero_variance_windows(self):
+        data = self._df().copy()
+        data['constant'] = 0.0
+        mean = data.rolling(self.WINDOW, min_periods=2).mean()
+        std = data.rolling(self.WINDOW, min_periods=2).std(ddof=0)
+        expected = ((data - mean) / std.where(std != 0)).iloc[-10:]
+        actual = (pt.from_pandas(data) + ~pt.rzsc(self.WINDOW) + pt.map).rows[-10:]
+        pd.testing.assert_frame_equal(actual, expected)
+
     # 20 rows of hardcoded random data (two columns x, y).
     # Expected values were derived by running rolling_cov / rolling_cor / rolling_ewma
     # on the same 7-row window that pynto uses (lookback = max(5, int(5*1.25)) = 6).
