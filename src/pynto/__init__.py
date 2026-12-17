@@ -31,6 +31,7 @@ from .message_bus import (
     use_redis_message_bus,
     use_sqs_message_bus,
 )
+from . import _engine as _engine
 
 db = get_client()
 

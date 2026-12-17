@@ -1,5 +1,6 @@
 import numpy as np
-import bottleneck as bn  # type: ignore[import-untyped]
+
+from ._kernels import ROLLING, Kernel
 
 
 def rank(inputs: np.ndarray, out: np.ndarray) -> None:
@@ -116,25 +117,11 @@ def rolling_ret(x: np.ndarray, window: int) -> np.ndarray:
 
 
 def rolling_cov(x: np.ndarray, window: int) -> np.ndarray:
-    if window < 2:
-        return np.full(x.shape[0], np.nan)
-    means = bn.move_mean(x, window, axis=0)
-    meanXY = bn.move_mean(np.multiply.reduce(x, axis=1), window)
-    return (  # type: ignore[no-any-return]
-        (meanXY - np.multiply.reduce(means, axis=1)) * window / (window - 1)
-    )
+    return Kernel('cov', ROLLING)(x, window)
 
 
 def rolling_cor(x: np.ndarray, window: int) -> np.ndarray:
-    vars_ = bn.move_var(x, window, axis=0, ddof=1)
-    covariance = rolling_cov(x, window)
-    denominator = np.sqrt(np.multiply.reduce(vars_, axis=1))
-    return np.divide(
-        covariance,
-        denominator,
-        out=np.full_like(covariance, np.nan),
-        where=denominator > 0,
-    )
+    return Kernel('cor', ROLLING)(x, window)
 
 
 def rolling_ewma(data: np.ndarray, window: int) -> np.ndarray:
@@ -198,10 +185,4 @@ def rolling_ews(data: np.ndarray, window: int) -> np.ndarray:
 
 
 def rolling_zsc(data: np.ndarray, window: int) -> np.ndarray:
-    std = bn.move_std(data, window=window, axis=0, min_count=2)
-    return np.divide(  # type: ignore[no-any-return]
-        (data - bn.move_mean(data, window=window, axis=0, min_count=2)),
-        std,
-        out=np.full_like(std, np.nan),
-        where=std != 0,
-    )
+    return Kernel('zsc', ROLLING)(data, window)

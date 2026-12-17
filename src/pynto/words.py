@@ -3,28 +3,30 @@ from __future__ import annotations
 import calendar
 import copy
 import datetime
+import logging
 import re
 import sys
-import logging
-import numpy as np
-import pandas as pd
 from dataclasses import dataclass
 from functools import partial
-from typing import Callable, TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Callable, cast
+
+import numpy as np
+import pandas as pd
 
 if TYPE_CHECKING:
     from .vocabulary import Vocabulary
 from . import database as db
+from ._kernels import GroupOperation
 from .base import (
-    Word,
     Column,
-    ResampleMethod,
-    resample,
     GroupShared,
-    SavedColumn,
     Quotation,
+    ResampleMethod,
+    SavedColumn,
+    Word,
+    resample,
 )
-from .periods import Range, Periodicity, datelike
+from .periods import Periodicity, Range, datelike
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(
@@ -797,7 +799,9 @@ class DivideByLast(Word):
 
     def operate(self, stack: list[Column]) -> None:
         if len(stack) < 2:
-            raise ValueError('div_last requires at least one numerator and a denominator')
+            raise ValueError(
+                'div_last requires at least one numerator and a denominator'
+            )
         inputs = stack[:]
         stack.clear()
         group = GroupShared()
@@ -928,7 +932,7 @@ class GroupOperator(Word):
         self,
         name: str,
         vocab: Vocabulary,
-        operation: Callable[[np.ndarray, np.ndarray], None],
+        operation: GroupOperation,
         slice_: slice = slice(-1, None),
         ascending: bool = True,
         allow_group_drops: bool = True,
@@ -957,13 +961,12 @@ class GroupOperator(Word):
 
 class Ntile(GroupOperator):
     def __init__(self, name: str, vocab: Vocabulary):
-        from .operations import ntile
+        from ._kernels import Kernel
 
-        self.ntile = ntile
         super().__init__(
             name,
             vocab,
-            operation=self.ntile,
+            operation=Kernel('ntile'),
             slice_=slice(None),
             allow_group_drops=False,
         )
@@ -971,24 +974,24 @@ class Ntile(GroupOperator):
     def __call__(self, bucket_count: int = 2) -> Word:
         if not isinstance(bucket_count, int) or bucket_count < 1:
             raise ValueError('bucket_count must be a positive integer')
-        from functools import partial
+        from ._kernels import Kernel
 
-        self.operation = partial(self.ntile, bucket_count=bucket_count)
+        self.operation = Kernel('ntile', argument=float(bucket_count))
         return super().__call__(locals())
 
 
 @dataclass(kw_only=True, eq=False)
 class GroupOperatorColumn(Column):
-    operation: Callable[[np.ndarray, np.ndarray], None]
+    operation: GroupOperation
     ascending: bool = True
 
     def operate(self) -> None:
         data = self.input_values
         if not self.ascending:
             data = data[::-1]
-            self.operation(data, out=self.group_values[::-1])  # type: ignore[call-arg]
+            self.operation(data, out=self.group_values[::-1])
         else:
-            self.operation(data, out=self.group_values)  # type: ignore[call-arg]
+            self.operation(data, out=self.group_values)
 
 
 class Roll(Word):

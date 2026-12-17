@@ -3,9 +3,8 @@ from __future__ import annotations
 import copy
 import datetime
 import logging
-import re
 import sys
-from collections import deque
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
@@ -14,10 +13,11 @@ if TYPE_CHECKING:
     from .vocabulary import Vocabulary
 
 import numpy as np
-import pandas as pd
 
 from . import database as db
-from .periods import Range, Period, Periodicity, datelike
+from .periods import Periodicity, Range
+
+type Bounds = tuple[datetime.date, datetime.date, Periodicity]
 
 DEBUG = False
 
@@ -77,6 +77,15 @@ class ColumnIDGenerator:
 
 
 _IDs = ColumnIDGenerator()
+_range_requests: ContextVar[list[tuple[Column, Range]] | None] = ContextVar(
+    'pynto_range_requests', default=None
+)
+_bounds_requests: ContextVar[dict[Shared, Bounds | None] | None] = ContextVar(
+    'pynto_bounds_requests', default=None
+)
+_compute_requests: ContextVar[Column | None] = ContextVar(
+    'pynto_compute_requests', default=None
+)
 
 
 class ResampleMethod(Enum):
@@ -132,6 +141,9 @@ class Column:
         pass
 
     def get_bounds(self) -> tuple[datetime.date, datetime.date, Periodicity] | None:
+        requested = _bounds_requests.get()
+        if requested is not None and self.shared in requested:
+            return requested[self.shared]
         bounds = None
         for col in reversed(self.shared.open_inputs):
             upstream = col.get_bounds()
@@ -148,9 +160,10 @@ class Column:
 
     def compute(self) -> None:
         assert self.range_ is not None
-        self.group.outputs[(self.range_, self.resampler)] = np.empty(
-            (len(self.range_), len(self.group.members)), order='F'
-        )
+        if _compute_requests.get() is not self:
+            self.group.outputs[(self.range_, self.resampler)] = np.empty(
+                (len(self.range_), len(self.group.members)), order='F'
+            )
         self._computed_key = (id(self.range_), self.resampler)
         self.operate()
         if self.range_ in self.group.closed_inputs:
@@ -194,6 +207,10 @@ class Column:
 
     def set_range(self, range_: Range) -> None:
         self.range_ = range_
+        requests = _range_requests.get()
+        if requests is not None:
+            requests.append((self, range_))
+            return
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(f'   c{self.id_} -> {range_}')
         if range_ not in self.group.closed_inputs:
@@ -363,68 +380,9 @@ class Word:
         return self
 
     def build_stack(self, stack: list[Column] | None = None) -> list[Column]:
-        if stack is None:
-            stack = []
-            prefix = 0
-        else:
-            prefix = 8
-        current: Word | None = self._head()
-        logger.debug(f'{" " * prefix}Evaluating words')
-        while current is not None:
-            if not current.called:  # need to set defaults (if any)
-                current()
-            if logger.isEnabledFor(logging.DEBUG):
-                logger.debug(f'{" " * (prefix + 3)}{current} slice {current.slice_}')
-            selected = list(range(len(stack))[current.slice_])
-            if current.filters:
-                filtered = []
-                for filter_ in current.filters:
-                    pattern = re.compile(filter_)
-                    for i in range(len(stack)):
-                        if bool(pattern.match(stack[i].header)):
-                            filtered.append(i)
-                selected = filtered
-            if current.inverse_selection:
-                selected = list(set(range(len(stack))) - set(selected))
-            if logger.isEnabledFor(logging.DEBUG):
-                logger.debug(
-                    f'{" " * (prefix + 6)}selected=[{",".join([f"c{stack[i].id_}" for i in selected])}]'
-                )
-            current_stack = []
-            to_delete = set()
-            already_selected = set()
-            for i in selected:
-                if current.copy_selected or i in already_selected:
-                    c = copy.copy(stack[i])
-                    current_stack.append(c)
-                else:
-                    to_delete.add(i)
-                    current_stack.append(stack[i])
-                already_selected.add(i)
+        from ._engine import build_stack
 
-            if current.discard_excluded:
-                excluded = set(range(len(stack))) - set(selected)
-                for i in excluded:
-                    if logger.isEnabledFor(logging.DEBUG):
-                        logger.debug(
-                            f'{" " * (prefix + 6)}dropping {debug_col_repr(stack[i], 4)}'
-                        )
-                    stack[i].drop()  # no longer needed as siblings
-                to_delete.update(excluded)
-            for i in sorted(to_delete, reverse=True):
-                if logger.isEnabledFor(logging.DEBUG):
-                    logger.debug(
-                        f'{" " * (prefix + 6)}remove from stack {debug_col_repr(stack[i], 4)}'
-                    )
-                del stack[i]
-            current.operate(current_stack)
-            stack.extend(current_stack)
-            current = current.next_
-            if logger.isEnabledFor(logging.DEBUG):
-                logger.debug(
-                    f'{" " * (prefix + 3)}stack=[{",".join([f"c{c.id_}" for c in stack])}]'
-                )
-        return stack
+        return build_stack(self, stack)
 
     @property
     def stack(self) -> list[Column]:
@@ -608,110 +566,9 @@ class Evaluator:
     def __init__(self, word: Word, values_only: bool = False):
         self.word = word
         self.values_only = values_only
+        self.stats: dict[str, int | float] = {}
 
     def __getitem__(self, key: slice | int | str | Range) -> Any:
-        _IDs.reset()
-        stack = self.word.build_stack()
-        min_, max_, per = None, None, None
-        for col in reversed(stack):
-            bounds = col.get_bounds()
-            if bounds:
-                min_ = bounds[0] if min_ is None else min(min_, bounds[0])
-                max_ = bounds[1] if max_ is None else max(max_, bounds[1])
-                per = bounds[2]
-        if isinstance(key, Range):
-            range_ = key
-        elif isinstance(key, datelike) or isinstance(key, int):
-            p = per if per else Periodicity.B
-            _per = p[key]
-            assert isinstance(_per, Period)
-            range_ = _per.to_range()
-        elif isinstance(key, slice):
-            start, stop, step = key.start, key.stop, key.step
-            p = Periodicity[step] if step else per if per else Periodicity.B
-            if isinstance(start, int) and max_ is not None:
-                if start < 0:
-                    start = p[max_] + start
-                else:
-                    assert min_ is not None
-                    start = p[min_] + start
-            if isinstance(stop, int) and max_ is not None:
-                if stop < 0:
-                    stop = p[max_] + stop
-                else:
-                    assert min_ is not None
-                    stop = p[min_] + stop
-            range_ = p[start or min_ : stop or max_]
-            assert isinstance(range_, Range)
-        else:
-            raise TypeError('Unsupported indexer')
-        logger.debug('Setting ranges')
-        for col in stack:
-            try:
-                col.set_range(range_)
-            except Exception as e:
-                logger.error(f'Error setting range for {col}')
-                raise e
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug(f'Stack\n{debug_stack(stack)}')
-        working = stack[:]
-        flat: deque[Column] = deque()
-        while working:
-            col = working.pop()
-            flat.append(col)
-            working.extend(col.inputs)
-        flat.reverse()
-        saveds = [col for col in flat if isinstance(col, SavedColumn)]
-        if saveds:
-            batch = db.get_client().connection.batch()
-            offsets: list[int] = []
-            needed_saveds: list[SavedColumn] = []
-            resample_ranges: list[Range | None] = []
-            for col in saveds:
-                if col.range_ and not col.computed:
-                    col.compute()  # initialize array
-                    if col.range_.periodicity != col.md.periodicity:
-                        r = col.range_.change_periodicity(col.md.periodicity)
-                        resample_ranges.append(r)
-                    else:
-                        r = col.range_
-                        resample_ranges.append(None)
-                    offsets.append(db.get_client()._req(col.md, r.start, r.stop, batch))
-                    needed_saveds.append(col)
-            for col, offset, bytes_, r_ in zip(
-                needed_saveds, offsets, batch.execute(), resample_ranges
-            ):
-                col.values[:] = np.nan
-                if len(bytes_) > 0:
-                    data = np.frombuffer(bytes_, col.md.type_.dtype)
-                    if r_ is not None:
-                        assert col.range_ is not None
-                        from_values = np.full((len(r_), 1), np.nan, order='F')
-                        from_values[offset : offset + len(data), 0] = data
-                        resample(col.range_, col.values, r_, from_values, col.resampler)
-                    else:
-                        col.values[offset : offset + len(data), 0] = data
-        logger.debug('Processing flat')
-        while flat:
-            col = flat.popleft()
-            if col.computed or not col.range_:
-                if logger.isEnabledFor(logging.DEBUG):
-                    logger.debug('    skip' + debug_col_repr(col, 1))
-                continue
-            try:
-                if logger.isEnabledFor(logging.DEBUG):
-                    logger.debug('    calc' + debug_col_repr(col, 1))
-                col.compute()
-            except Exception as e:
-                raise ValueError(f'Unable to operate {col!r}') from e
-            # col.inputs = []
-        if not stack:
-            return None
-        values = np.concatenate([col.values for col in stack]).reshape(
-            (len(range_), len(stack)), order='F'
-        )
-        if self.values_only:
-            return values
-        return pd.DataFrame(
-            values, columns=[col.header for col in stack], index=range_.to_index()
-        )
+        from ._engine import evaluate
+
+        return evaluate(self, key)

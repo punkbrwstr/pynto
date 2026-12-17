@@ -3,36 +3,12 @@ from __future__ import annotations
 import logging
 import re
 import sys
-from functools import partial
 from typing import Any, Callable
 
-import bottleneck as bn  # type: ignore[import-untyped]
 import numpy as np
 
-from .base import Word, ResampleMethod
-from .operations import (
-    dec_op,
-    expanding_diff,
-    expanding_lag,
-    expanding_mean,
-    expanding_ret,
-    expanding_std,
-    expanding_var,
-    inc_op,
-    percentile,
-    rank,
-    rolling_cor,
-    rolling_cov,
-    rolling_diff,
-    rolling_ewma,
-    rolling_ews,
-    rolling_ewv,
-    rolling_lag,
-    rolling_ret,
-    rolling_zsc,
-    zero_first_op,
-    zero_to_na_op,
-)
+from ._kernels import REDUCTION, ROLLING, SCAN, GroupOperation, Kernel
+from .base import ResampleMethod, Word
 from .words import (
     Call,
     Cleave,
@@ -40,16 +16,13 @@ from .words import (
     Compose,
     Constant,
     ConstantRange,
-    DivideByLast,
-    SubtractLast,
     Daycount,
+    DivideByLast,
     FFill,
     Fill,
     FillFirst,
     FromPandas,
     GroupOperator,
-    HMap,
-    HSort,
     HeaderAlphabetize,
     HeaderApply,
     HeaderFormat,
@@ -57,6 +30,8 @@ from .words import (
     HeaderReplace,
     HeaderSet,
     HeaderSetAll,
+    HMap,
+    HSort,
     IfExists,
     IfExistsElse,
     IfHeaders,
@@ -79,6 +54,7 @@ from .words import (
     Saved,
     SetPeriodicity,
     SetStart,
+    SubtractLast,
     Timestamp,
     YearFraction,
 )
@@ -93,7 +69,10 @@ logging.basicConfig(
 
 def expanding_wrapper(
     func: Callable[..., Any],
-) -> Callable[[np.ndarray, np.ndarray], None]:
+) -> GroupOperation:
+    if type(func) is Kernel:
+        return func
+
     def wrapper(
         a: np.ndarray, out: np.ndarray, func: Callable[..., Any] = func
     ) -> None:
@@ -259,8 +238,11 @@ vocab['halpha'] = (cat, 'Set headers to alphabetical values', HeaderAlphabetize)
 
 cat = 'Combinators'
 vocab['call'] = (cat, 'Applies quotation', Call)
-vocab['call0'] = (cat, 'Shortcut for applying quotation without consuming anything from stack',
-                    lambda name, vocab: Call(name, vocab).cols[-1:0])
+vocab['call0'] = (
+    cat,
+    'Shortcut for applying quotation without consuming anything from stack',
+    lambda name, vocab: Call(name, vocab).cols[-1:0],
+)
 vocab['map'] = (cat, 'Applies quotation in groups of _every_', Map)
 vocab['repeat'] = (cat, 'Applies quotation _times_ times', Repeat)
 vocab['hmap'] = (
@@ -312,19 +294,19 @@ vocab['sync'] = (
     cat,
     'Align available data by setting all values to NaN when any values is NaN',
     lambda name, vocab: GroupOperator(
-        name, vocab, expanding_wrapper(lambda a: a), slice_=slice(None)
+        name, vocab, Kernel('sync', SCAN), slice_=slice(None)
     ),
 )
 vocab['join'] = (cat, 'Joins two columns at _date_', Join)
 vocab['zero_first'] = (
     cat,
     'Changes first value to zero',
-    lambda name, vocab: GroupOperator(name, vocab, zero_first_op),
+    lambda name, vocab: GroupOperator(name, vocab, Kernel('zero_first')),
 )
 vocab['zero_to_na'] = (
     cat,
     'Changes zeros to nans',
-    lambda name, vocab: GroupOperator(name, vocab, zero_to_na_op),
+    lambda name, vocab: GroupOperator(name, vocab, Kernel('zero_to_na')),
 )
 cat = 'Resample methods'
 vocab['resample_sum'] = (
@@ -379,76 +361,70 @@ _funcs = [
     (
         'add',
         'Addition',
-        partial(bn.nansum, axis=1),
-        partial(bn.move_sum, axis=0),
-        np.add.accumulate,
+        Kernel('add', REDUCTION),
+        Kernel('add', ROLLING),
+        Kernel('add', SCAN),
     ),
-    (
-        'sub',
-        'Subtraction',
-        partial(np.subtract.reduce, axis=1),
-        None,
-        np.subtract.accumulate,
-    ),
-    (
-        'mul',
-        'Multiplication',
-        partial(np.multiply.reduce, axis=1),
-        None,
-        np.multiply.accumulate,
-    ),
-    ('div', 'Division', partial(np.divide.reduce, axis=1), None, None),
-    ('pow', 'Power', partial(np.power.reduce, axis=1), None, None),
-    ('mod', 'Modulo', partial(np.mod.reduce, axis=1), None, None),
+    ('sub', 'Subtraction', Kernel('sub', REDUCTION), None, Kernel('sub', SCAN)),
+    ('mul', 'Multiplication', Kernel('mul', REDUCTION), None, Kernel('mul', SCAN)),
+    ('div', 'Division', Kernel('div', REDUCTION), None, None),
+    ('pow', 'Power', Kernel('pow', REDUCTION), None, None),
+    ('mod', 'Modulo', Kernel('mod', REDUCTION), None, None),
     (
         'avg',
         'Arithmetic average',
-        partial(bn.nanmean, axis=1),
-        partial(bn.move_mean, axis=0, min_count=2),
-        expanding_mean,
+        Kernel('avg', REDUCTION),
+        Kernel('avg', ROLLING),
+        Kernel('avg', SCAN),
     ),
     (
         'std',
         'Standard deviation',
-        partial(bn.nanstd, axis=1),
-        partial(bn.move_std, axis=0),
-        expanding_std,
+        Kernel('std', REDUCTION),
+        Kernel('std', ROLLING),
+        Kernel('std', SCAN),
     ),
     (
         'var',
         'Variance',
-        partial(bn.nanvar, axis=1),
-        partial(bn.move_var, axis=0),
-        expanding_var,
+        Kernel('var', REDUCTION),
+        Kernel('var', ROLLING),
+        Kernel('var', SCAN),
     ),
     (
         'min',
         'Minimum',
-        partial(bn.nanmin, axis=1),
-        partial(bn.move_min, axis=0),
-        np.minimum.accumulate,
+        Kernel('min', REDUCTION),
+        Kernel('min', ROLLING),
+        Kernel('min', SCAN),
     ),
     (
         'max',
         'Maximum',
-        partial(bn.nanmax, axis=1),
-        partial(bn.move_max, axis=0),
-        np.maximum.accumulate,
+        Kernel('max', REDUCTION),
+        Kernel('max', ROLLING),
+        Kernel('max', SCAN),
     ),
+    ('med', 'Median', Kernel('med', REDUCTION), Kernel('med', ROLLING), None),
+    ('lag', 'Lag', None, Kernel('lag', ROLLING), Kernel('lag', SCAN)),
+    ('dif', 'Lagged difference', None, Kernel('dif', ROLLING), Kernel('dif', SCAN)),
+    ('ret', 'Lagged return', None, Kernel('ret', ROLLING), Kernel('ret', SCAN)),
     (
-        'med',
-        'Median',
-        partial(bn.nanmedian, axis=1),
-        partial(bn.move_median, axis=1),
+        'ewm',
+        'Exponentially-weighted moving average',
+        None,
+        Kernel('ewm', ROLLING),
         None,
     ),
-    ('lag', 'Lag', None, rolling_lag, expanding_lag),
-    ('dif', 'Lagged difference', None, rolling_diff, expanding_diff),
-    ('ret', 'Lagged return', None, rolling_ret, expanding_ret),
-    ('ewm', 'Exponentially-weighted moving average', None, rolling_ewma, None),
-    ('ewv', 'Exponentially-weighted variance', None, rolling_ewv, None),
-    ('ews', 'Exponentially-weighted standard deviation', None, rolling_ews, None),
-    ('zsc', 'Z-score', None, rolling_zsc, None),
+    ('ewv', 'Exponentially-weighted variance', None, Kernel('ewv', ROLLING), None),
+    (
+        'ews',
+        'Exponentially-weighted standard deviation',
+        None,
+        Kernel('ews', ROLLING),
+        None,
+    ),
+    ('zsc', 'Z-score', None, Kernel('zsc', ROLLING), None),
 ]
 for code, desc, red, roll, scan in _funcs:
     if red:
@@ -485,7 +461,12 @@ for code, desc, red, roll, scan in _funcs:
         )
 
 
-def _comparison(operation: Callable[[np.ndarray, np.ndarray], np.ndarray]):
+def _comparison(
+    operation: Callable[..., np.ndarray],
+) -> Callable[[np.ndarray], np.ndarray]:
+    if type(operation) is Kernel:
+        return operation
+
     def compare(inputs: np.ndarray) -> np.ndarray:
         return operation(inputs[:, 0], inputs[:, 1]).astype(float)
 
@@ -493,12 +474,12 @@ def _comparison(operation: Callable[[np.ndarray, np.ndarray], np.ndarray]):
 
 
 _comparisons = [
-    ('greater', 'Greater than', np.greater),
-    ('greater_equal', 'Greater than or equal to', np.greater_equal),
-    ('less', 'Less than', np.less),
-    ('less_equal', 'Less than or equal to', np.less_equal),
-    ('not_equal', 'Not equal to', np.not_equal),
-    ('equal', 'Equal to', np.equal),
+    ('greater', 'Greater than', Kernel('greater', REDUCTION)),
+    ('greater_equal', 'Greater than or equal to', Kernel('greater_equal', REDUCTION)),
+    ('less', 'Less than', Kernel('less', REDUCTION)),
+    ('less_equal', 'Less than or equal to', Kernel('less_equal', REDUCTION)),
+    ('not_equal', 'Not equal to', Kernel('not_equal', REDUCTION)),
+    ('equal', 'Equal to', Kernel('equal', REDUCTION)),
 ]
 for code, desc, operation in _comparisons:
     vocab[code] = (
@@ -521,14 +502,14 @@ vocab['rcov'] = (
     'Rolling Window',
     'Covariance',
     lambda name, vocab: RollingReduction(
-        name, vocab, rolling_cov, slice_=slice(-2, None)
+        name, vocab, Kernel('cov', ROLLING), slice_=slice(-2, None)
     ),
 )
 vocab['rcor'] = (
     'Rolling Window',
     'Correlation',
     lambda name, vocab: RollingReduction(
-        name, vocab, rolling_cor, slice_=slice(-2, None)
+        name, vocab, Kernel('cor', ROLLING), slice_=slice(-2, None)
     ),
 )
 vocab['ewm_mean'] = vocab.pop('rewm')
@@ -540,54 +521,58 @@ cat = 'One-for-one functions'
 vocab['neg'] = (
     cat,
     'Additive inverse',
-    lambda name, vocab: GroupOperator(name, vocab, np.negative),
+    lambda name, vocab: GroupOperator(name, vocab, Kernel('neg')),
 )
 vocab['inv'] = (
     cat,
     'Multiplicative inverse',
-    lambda name, vocab: GroupOperator(name, vocab, np.reciprocal),
+    lambda name, vocab: GroupOperator(name, vocab, Kernel('inv')),
 )
 vocab['abs'] = (
     cat,
     'Absolute value',
-    lambda name, vocab: GroupOperator(name, vocab, np.abs),
+    lambda name, vocab: GroupOperator(name, vocab, Kernel('abs')),
 )
 vocab['sqrt'] = (
     cat,
     'Square root',
-    lambda name, vocab: GroupOperator(name, vocab, np.sqrt),
+    lambda name, vocab: GroupOperator(name, vocab, Kernel('sqrt')),
 )
 vocab['log'] = (
     cat,
     'Natural log',
-    lambda name, vocab: GroupOperator(name, vocab, np.log),
+    lambda name, vocab: GroupOperator(name, vocab, Kernel('log')),
 )
 vocab['exp'] = (
     cat,
     'Exponential',
-    lambda name, vocab: GroupOperator(name, vocab, np.exp),
+    lambda name, vocab: GroupOperator(name, vocab, Kernel('exp')),
 )
 vocab['lnot'] = (
     cat,
     'Logical not',
-    lambda name, vocab: GroupOperator(name, vocab, np.logical_not),
+    lambda name, vocab: GroupOperator(name, vocab, Kernel('lnot')),
 )
 vocab['expm1'] = (
     cat,
     'Exponential minus one',
-    lambda name, vocab: GroupOperator(name, vocab, np.expm1),
+    lambda name, vocab: GroupOperator(name, vocab, Kernel('expm1')),
 )
 vocab['log1p'] = (
     cat,
     'Natural log of increment',
-    lambda name, vocab: GroupOperator(name, vocab, np.log1p),
+    lambda name, vocab: GroupOperator(name, vocab, Kernel('log1p')),
 )
-vocab['sign'] = (cat, 'Sign', lambda name, vocab: GroupOperator(name, vocab, np.sign))
+vocab['sign'] = (
+    cat,
+    'Sign',
+    lambda name, vocab: GroupOperator(name, vocab, Kernel('sign')),
+)
 vocab['rank'] = (
     cat,
     'Row-wise rank',
     lambda name, vocab: GroupOperator(
-        name, vocab, rank, slice_=slice(None), allow_group_drops=False
+        name, vocab, Kernel('rank'), slice_=slice(None), allow_group_drops=False
     ),
 )
 vocab['ntile'] = (
@@ -599,7 +584,7 @@ vocab['percentile'] = (
     cat,
     'Row-wise percentile rank',
     lambda name, vocab: GroupOperator(
-        name, vocab, percentile, slice_=slice(None), allow_group_drops=False
+        name, vocab, Kernel('percentile'), slice_=slice(None), allow_group_drops=False
     ),
 )
 vocab['div_last'] = (
@@ -615,10 +600,10 @@ vocab['sub_last'] = (
 vocab['inc'] = (
     cat,
     'Increment',
-    lambda name, vocab: GroupOperator(name, vocab, inc_op),
+    lambda name, vocab: GroupOperator(name, vocab, Kernel('inc')),
 )
 vocab['dec'] = (
     cat,
     'Decrement',
-    lambda name, vocab: GroupOperator(name, vocab, dec_op),
+    lambda name, vocab: GroupOperator(name, vocab, Kernel('dec')),
 )

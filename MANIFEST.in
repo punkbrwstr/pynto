@@ -1,0 +1,3 @@
+recursive-include src/pynto/_c *.c *.h *.txt
+recursive-include tests *.py
+recursive-include benchmarks *.py

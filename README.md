@@ -36,6 +36,187 @@ Here's a program to calculate deviations from moving average for each column in 
 pip install pynto
 ```
 
+## Native execution
+
+Built-in Word interpretation, column-graph planning, range specialization, and
+numerical execution use the `pynto._native` C extension. The public composition,
+indexing, vocabulary, ndarray, and DataFrame APIs are unchanged. Existing custom
+Words and Columns still work through Python graph-building and execution bridges;
+overridden methods and replaced callables are not silently treated as built-ins.
+There is no silent Python-evaluator fallback when the extension is missing.
+
+The computation core uses C11, CPython's buffer protocol, and the platform math
+library. It does not import NumPy, link against its C API, or require its headers
+to build. NumPy and pandas remain Python compatibility dependencies for public
+results, pandas inputs, custom callbacks, the existing seeded RNG, and NumPy's
+version/CPU-dependent unstable ordering of rank ties. Bottleneck is no longer a
+runtime dependency; it is an optional development oracle. Its notice is included
+in `src\pynto\_c\Bottleneck-LICENSE.txt`.
+
+### Graphs, storage, and ownership
+
+The engine builds native node, edge, group, task, and schedule arrays. Bounds
+inference and built-in dependency/range traversal are iterative, including
+expressions deeper than Python's recursion limit. A task is specialized by its
+node, range, periodicity, and resampler; different cumulative histories are not
+incorrectly merged. Identical source requests are deduplicated separately.
+
+Python Column dataclasses are still created eagerly as mutable metadata facades.
+This intentionally preserves existing constructor, subclass, introspection, and
+custom-Word behavior rather than introducing incompatible lazy proxy objects.
+Numerical data and native execution do not recurse through those facades.
+
+After specialization, the planner calculates last uses and allocates an aligned,
+liveness-reused scratch/workspace arena. **Plan peak simultaneously live storage,
+not the sum of all intermediates.** Final results have a separate allocation so
+retaining one result does not retain the scratch arena. Eligible producers write
+directly into dense, writable, column-major float64 result columns. Contiguous
+loops have compiler-vectorizable fast paths; recurrences and sorting are not
+promised to vectorize. Pure native numerical spans release the GIL, without
+introducing internal worker threads or fast-math reassociation.
+
+| Boundary | Copy behavior |
+| --- | --- |
+| Full-cover little-endian float64 database input | Borrow the response buffer and retain its owner. |
+| Native intermediates | Pass column views, without concatenating input matrices. |
+| Native result to ndarray/DataFrame | Wrap the result owner; DataFrame construction requests no copy. |
+| Conversion, padding, resampling, immutable sources, duplicated outputs | Materialize where needed for the existing dense, writable API. |
+| Python callbacks | Preserve isolated `input_values` temporaries and pin exposed upstream/output storage, including transitively retained views. |
+
+Saved int64/bool data still becomes float64 when evaluated as a Word; direct
+database reads retain their existing stored dtype. Arbitrarily aligned byte
+buffers are read safely. Source, callback, and result owners remain alive for
+their exported views.
+
+Legacy grouped missing-data semantics are retained: `pt.cadd.cols[:]` filters
+complete rows across the whole group, whereas `~pt.cadd + pt.map` accumulates
+each column independently. Window history, statistical conventions, EW behavior,
+and NumPy floating-point warning/callback policies are preserved. Two unsafe
+reference behaviors are corrected: leading pandas padding initializes every
+column, and grouped `set_start` handles all columns rather than failing a shape
+assignment. Native range ordinals are checked and currently limited to
+`+/-4,000,000` for calendar-arithmetic safety.
+
+There are no cross-evaluation plan/data caches: Words, source metadata, and input
+frames are mutable. Concurrent mutation of an input is not made safe by releasing
+the GIL. Plan caching needs invalidation/versioning; fusion, CPU-specific dispatch,
+parallel scheduling, and a public read-only columnar result API are separate
+design decisions.
+
+### Building and validation
+
+Normal wheel installs need no compiler. Source builds use standard setuptools /
+PEP 517 and require Python development headers plus MSVC C++ Build Tools on
+Windows, GCC/Clang on Linux, or Apple's command-line tools on macOS. Cython,
+CMake, BLAS, OpenMP, and NumPy build headers are not required.
+
+Windows x64 source/wheel installations have been exercised with standard-GIL
+CPython 3.12, 3.13, and 3.14, including clean environments without Bottleneck.
+The wheel workflow configures those Python versions for Windows x64, Linux
+x86_64/aarch64, and macOS Intel/Apple Silicon. Linux/macOS jobs are configured,
+not locally verified. PyPy, 32-bit, free-threaded CPython, and Windows ARM64 are
+not part of the initial wheel matrix.
+
+Development commands, shown for PowerShell:
+
+```powershell
+python -m pip install -e ".[dev]"
+python tests\run_suite.py
+python -m build
+```
+
+The suite runner uses disposable SQLite storage, including for the original
+database-writing tests. Setting `PYNTO_TEST_REDIS=1` additionally enables a live
+Redis round trip using unpredictable namespaced keys and exact cleanup; it does
+not redirect the ordinary tests to Redis. Connection credentials come from the
+existing environment settings.
+
+`PYNTO_VECTOR_REPORT=1` enables compiler vectorization diagnostics.
+`PYNTO_SANITIZE=1` enables MSVC AddressSanitizer or GCC/Clang address/undefined
+behavior instrumentation. Sanitized runs need the corresponding runtime loader
+setup and `PYTHONMALLOC=malloc`; the workflow demonstrates the Linux setup.
+MSVC AddressSanitizer has also been exercised locally.
+
+### Benchmarking
+
+```powershell
+python benchmarks\run.py --workload synthetic --rows 3000 --repeat 5
+python benchmarks\run.py --workload amova --ingen-src ..\ingen\src --rows 21 --repeat 3
+```
+
+Other workload names are `macro-inputs`, `macro-country`, `macro-eco`,
+`macro-assets`, and `macro-forecast`. The Ingen checkout is a benchmark consumer,
+not a package dependency or rewrite target. Provider downloads and database
+writes are blocked by the harness. It calls workload factories directly, not
+library update jobs.
+
+For deterministic comparisons, capture the original implementation's inputs with
+`--repeat 1 --record-reads <reads.json> --snapshot <expected.npz> --output <capture.json>`.
+Then run each implementation with `--replay-reads <reads.json>`,
+`--compare <expected.npz>`, and `--compare-report <capture.json>`. Select the
+archived reference source using `PYTHONPATH`, clearing it for the native run.
+Replay uses JSON/base64 data, not unpickling; unknown reads fail rather than
+falling back to the live database. Capture rejects a source that changes between
+identical reads. **Captured reads and numeric snapshots contain private financial
+data: keep them outside the repository.** Clock-sensitive queries may require a
+new capture when the evaluation date changes.
+
+Reports distinguish live/capture/replay I/O, workload import/setup time, factory time,
+evaluation time, individual native stages, transport commands/payloads, process
+RSS, source versions, and native allocation/copy counters. Copies counted by C
+do not include every NumPy/pandas/custom-callback adapter allocation. In replay,
+"transport" measures local lookup/decoding, not Redis or network performance.
+
+For the monthly eco/assets/forecast endpoints, the harness clips `range_func`
+to the requested periods and scopes the forecast's otherwise unrestricted
+`.all` mean evaluation to the same range. Risk still includes the model's
+750-business-day lookback. The forecast's pandas EW covariance and SciPy CDF
+remain unchanged and must not be attributed to native Pynto kernels.
+
+### Measured results
+
+Measurements on Windows x64, Intel Core i7-14700T, CPython 3.13.5, NumPy 2.5.5,
+pandas 3.1.2, and MSVC 19.50 (`/O2 /std:c11 /fp:precise`). The reference is commit
+`627d743` with Bottleneck 1.6.1. Values below are medians of five public-call
+samples after workload imports, including factory construction and evaluation.
+Original/native processes were alternated by workload. All replay results match
+the same captured values, NaN positions, labels, and metadata versions
+(`rtol=1e-9`, `atol=1e-11`).
+
+| Workload | Result shape | Reference | Native | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Synthetic, in-memory | 3000 x 32 | 70.88 ms | 7.14 ms | 9.92x |
+| Amova, replay | 1 x 10314 | 1.583 s | 0.722 s | 2.19x |
+| Amova, replay | 21 x 10314 | 1.633 s | 0.730 s | 2.24x |
+| Amova, replay | 252 x 10314 | 1.724 s | 0.769 s | 2.24x |
+| Macro inputs, replay | 21 x 200 | 20.47 ms | 8.26 ms | 2.48x |
+| Macro country, replay | 252 x 160 | 45.74 ms | 18.33 ms | 2.50x |
+| Macro eco, replay | 21 x 88 | 35.42 ms | 17.45 ms | 2.03x |
+| Macro assets, replay | 21 x 1024 | 148.10 ms | 55.96 ms | 2.65x |
+| Whole scoped macro forecast, replay | 1344 x 66 | 846.34 ms | 730.89 ms | 1.16x |
+
+With live Redis, three-sample Amova medians were **17.575 s reference versus
+16.615 s native**, about a 5.5% latency reduction. These are uncontrolled live
+timings, not identical-input numerical comparisons: source data changed during
+the investigation, which is why parity uses replay. Roughly 15.8 s remained in
+transport; profiling found 1,151 sequential Ingen market-metadata lookups.
+Batching those lookups is more promising than adding another C Redis client:
+hiredis already parses responses natively. No Ingen calculations or Redis
+transport implementations were changed.
+
+The 21-row replay used 27,028 specialized tasks, a 116,032-byte scratch/workspace
+arena, and a separate 1,732,752-byte result. Representative counters were
+1,240,248 borrowed source bytes, 650,936 source-materialization bytes, and
+385,056 final-copy bytes. The 252-row run used 804,416 scratch/workspace bytes
+for a 20,793,024-byte result. Its peak process RSS fell from about 418 MiB to
+352 MiB. The one-row run instead used about 5 MiB more peak RSS for native graph
+metadata: tiny ranges are not guaranteed a process-memory win.
+
+About 0.069 s of the native scoped forecast's 0.731 s was inside Pynto
+evaluations; the remaining model/pandas/SciPy work limits whole-model gains.
+First-call samples, workload setup, process RSS, and stage details are retained
+in the local JSON reports rather than conflated with these medians.
+
 ## Reference
 
 ### The Basics

@@ -1,0 +1,577 @@
+from __future__ import annotations
+
+import gc
+import os
+import subprocess
+import sys
+import unittest
+import uuid
+from dataclasses import dataclass, field
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+
+import pynto as pt
+from pynto import _engine, _native, database
+from pynto.base import Column, SavedColumn, Word
+from pynto.connection import SQLiteConnection
+from pynto.periods import Periodicity, Range
+
+
+@dataclass(kw_only=True, eq=False)
+class CallbackColumn(Column):
+    retained: list[np.ndarray] = field(default_factory=list)
+
+    def set_input_range(self, inputs: list[Column]) -> None:
+        assert self.range_ is not None
+        for column in inputs:
+            column.set_range(self.range_.expand(-3))
+
+    def operate(self) -> None:
+        self.retained.extend((self.inputs[0].values, self.values))
+        self.values[:] = self.input_values[3:] * 2
+
+
+class CallbackWord(Word):
+    def __init__(self, retained: list[np.ndarray]):
+        super().__init__('neg', pt.vocabulary.vocab)
+        self.retained = retained
+
+    def operate(self, stack: list[Column]) -> None:
+        source = stack.pop()
+        column = CallbackColumn(header=source.header, retained=self.retained)
+        column.shared.open_inputs.append(source)
+        stack.append(column)
+
+
+class SuppliedColumns(Word):
+    def __init__(self, columns: list[Column]):
+        super().__init__('supplied', pt.vocabulary.vocab)
+        self.supplied = columns
+
+    def operate(self, stack: list[Column]) -> None:
+        stack.extend(self.supplied)
+
+
+@dataclass(kw_only=True, eq=False)
+class ComputeColumn(Column):
+    calls: list[str] = field(default_factory=list)
+
+    def compute(self) -> None:
+        self.calls.append('compute')
+        super().compute()
+        self.group.outputs[(self.range_, self.resampler)] = np.full(
+            (len(self.range_), len(self.group.members)), 12.0, order='C'
+        )
+
+
+class TestNativeGraph(unittest.TestCase):
+    def test_deep_graph_uses_flat_schedule_and_reuses_scratch(self):
+        depth = sys.getrecursionlimit() + 101
+        evaluator = (pt.c(1) + ~pt.neg + pt.repeat(depth)).values
+        actual = evaluator[Range(0, 20, Periodicity.B)]
+        np.testing.assert_array_equal(actual, (-1.0) ** depth)
+        self.assertEqual(evaluator.stats['tasks'], depth + 1)
+        self.assertEqual(evaluator.stats['final_copy_bytes'], 0)
+        self.assertLessEqual(
+            evaluator.stats['scratch_bytes'] - evaluator.stats['workspace_bytes'], 384
+        )
+
+    def test_builtin_evaluation_does_not_concatenate_inputs_or_outputs(self):
+        word = pt.c(1, 2, 3) + pt.cadd.cols[:] + pt.ravg(3).cols[:]
+        with patch.object(np, 'concatenate', side_effect=AssertionError('copied')):
+            result = word.values[Range(0, 16, Periodicity.B)]
+        self.assertEqual(result.shape, (16, 3))
+        self.assertTrue(result.flags.f_contiguous)
+        self.assertTrue(result.flags.writeable)
+        result[0, 0] = 77
+        self.assertEqual(result[0, 0], 77)
+
+    def test_callback_range_hook_and_escaped_views_have_independent_owners(self):
+        retained: list[np.ndarray] = []
+        word = pt.period_ordinal + CallbackWord(retained) + pt.inc
+        result = word.values[Range(10, 20, Periodicity.B)]
+        np.testing.assert_array_equal(result[:, 0], np.arange(10, 20) * 2 + 1)
+        self.assertEqual(len(retained), 2)
+        gc.collect()
+        np.testing.assert_array_equal(retained[0][:, 0], np.arange(7, 20))
+        np.testing.assert_array_equal(retained[1][:, 0], np.arange(10, 20) * 2)
+        retained[0][:] = -999
+        retained[1][:] = -999
+        np.testing.assert_array_equal(result[:, 0], np.arange(10, 20) * 2 + 1)
+
+    def test_replaced_builtin_callable_uses_python_bridge(self):
+        operation = pt.neg
+
+        def custom(data, *, out):
+            out[:] = data + 7
+
+        operation.operation = custom
+        result = (pt.c(3) + operation).values[Range(0, 4, Periodicity.B)]
+        np.testing.assert_array_equal(result, 10)
+
+    def test_reentrant_callback_does_not_reset_column_identity(self):
+        operation = pt.neg
+
+        def custom(data, *, out):
+            offset = (pt.c(5) + pt.inc).values[0][0, 0]
+            out[:] = data + offset
+
+        operation.operation = custom
+        result = (pt.c(3) + operation + pt.dup + pt.add).values[0]
+        np.testing.assert_array_equal(result, [[18]])
+
+    def test_grouped_and_mapped_complete_case_scans_are_distinct(self):
+        frame = pd.DataFrame(
+            [[1, 10], [2, np.nan], [3, 30], [np.nan, 40], [5, 50]],
+            index=Periodicity.B[:5].to_index(),
+        )
+        grouped = (pt.from_pandas(frame) + pt.cadd.cols[:]).values[:]
+        mapped = (pt.from_pandas(frame) + ~pt.cadd + pt.map).values[:]
+        np.testing.assert_allclose(
+            grouped, [[1, 10], [np.nan, np.nan], [4, 40], [np.nan, np.nan], [9, 90]]
+        )
+        np.testing.assert_allclose(
+            mapped, [[1, 10], [3, np.nan], [6, 40], [np.nan, 80], [11, 130]]
+        )
+
+    def test_results_do_not_alias_other_evaluations_or_source_frame(self):
+        frame = pd.DataFrame(
+            np.arange(20, dtype=float).reshape((10, 2)),
+            index=Periodicity.B[:10].to_index(),
+        )
+        word = pt.from_pandas(frame) + pt.inc.cols[:]
+        first = word.values[:]
+        second = word.values[:]
+        self.assertFalse(np.shares_memory(first, second))
+        self.assertFalse(np.shares_memory(first, frame.to_numpy()))
+        first[:] = -1
+        np.testing.assert_array_equal(second, frame.to_numpy() + 1)
+
+    def test_dataframe_shares_and_retains_native_result_storage(self):
+        views = []
+
+        def capture(owner, rows, columns, offset):
+            view = _engine.array_view(owner, rows, columns, offset)
+            views.append(view)
+            return view
+
+        with patch.dict(_engine._bindings, array_view=capture):
+            frame = (pt.period_ordinal + pt.dup + pt.inc).rows[
+                Range(3, 8, Periodicity.B)
+            ]
+        result = views[-1]
+        self.assertTrue(np.shares_memory(frame.to_numpy(copy=False), result))
+        result[0, 0] = 100
+        self.assertEqual(frame.iat[0, 0], 100)
+        frame.iat[0, 1] = 200
+        self.assertEqual(result[0, 1], 200)
+        views.clear()
+        del result
+        gc.collect()
+        np.testing.assert_array_equal(
+            frame.to_numpy(), [[100, 200], [4, 5], [5, 6], [6, 7], [7, 8]]
+        )
+
+    def test_nearly_constant_rolling_correlation_matches_bottleneck(self):
+        try:
+            import bottleneck as bn
+        except ImportError:
+            self.skipTest('optional Bottleneck compatibility oracle')
+
+        random = np.random.default_rng(42)
+        data = np.array([0.1, 0.2]) + random.normal(0, 1e-7, (1024, 2))
+        window = 60
+        means = bn.move_mean(data, window, axis=0)
+        products = bn.move_mean(np.multiply.reduce(data, axis=1), window)
+        covariance = (
+            (products - np.multiply.reduce(means, axis=1)) * window / (window - 1)
+        )
+        denominator = np.sqrt(
+            np.multiply.reduce(bn.move_var(data, window, axis=0, ddof=1), axis=1)
+        )
+        expected = np.divide(
+            covariance,
+            denominator,
+            out=np.full_like(covariance, np.nan),
+            where=denominator > 0,
+        )
+        frame = pd.DataFrame(data, index=Periodicity.B[: data.shape[0]].to_index())
+        actual = (pt.from_pandas(frame) + pt.rcor(window)).values[:]
+        np.testing.assert_allclose(actual[:, 0], expected, rtol=1e-10, atol=1e-10)
+
+    def test_callback_exception_keeps_original_cause(self):
+        operation = pt.neg
+
+        def custom(data, *, out):
+            raise RuntimeError('custom operation failed')
+
+        operation.operation = custom
+        with self.assertRaises(ValueError) as error:
+            (pt.c(1) + operation).values[0]
+        self.assertIsInstance(error.exception.__cause__, RuntimeError)
+        self.assertEqual(str(error.exception.__cause__), 'custom operation failed')
+
+    def test_native_buffer_rejects_negative_and_overflowing_sizes(self):
+        for size in (-1, sys.maxsize, sys.maxsize + 1):
+            with self.subTest(size=size), self.assertRaises(OverflowError):
+                _native.buffer(size)
+
+    def test_native_kernel_rejects_invalid_buffer_and_output_shapes(self):
+        with self.assertRaises(TypeError):
+            _native.apply('neg', 0, np.zeros(2, dtype=np.int64), np.zeros(2))
+        with self.assertRaises(ValueError):
+            _native.apply('neg', 0, np.zeros(2), np.zeros(3))
+        destination = np.zeros(2)
+        destination.flags.writeable = False
+        with self.assertRaises(ValueError):
+            _native.apply('neg', 0, np.zeros(2), destination)
+
+    def test_custom_compute_override_can_replace_output_storage(self):
+        calls: list[str] = []
+        column = ComputeColumn(calls=calls)
+        result = (SuppliedColumns([column]) + pt.inc).values[Range(0, 4, Periodicity.B)]
+        self.assertEqual(calls, ['compute'])
+        np.testing.assert_array_equal(result, 13)
+
+    def test_strided_callback_output_retains_its_exporter(self):
+        column = Column()
+        retained = []
+
+        def compute():
+            values = np.arange(16.0).reshape(8, 2)[::-2, :1]
+            retained.append(values)
+            column.group.outputs[(column.range_, column.resampler)] = values
+
+        column.compute = compute
+        result = (SuppliedColumns([column]) + pt.inc).values[Range(0, 4, Periodicity.B)]
+        gc.collect()
+        np.testing.assert_array_equal(result[:, 0], [15, 11, 7, 3])
+        retained[0][:] = -1
+        np.testing.assert_array_equal(result[:, 0], [15, 11, 7, 3])
+
+    def test_custom_compute_rejects_an_incompatible_shape(self):
+        column = Column()
+        column.compute = lambda: column.group.outputs.__setitem__(
+            (column.range_, column.resampler), np.zeros((3, 1))
+        )
+        with self.assertRaises(ValueError) as error:
+            SuppliedColumns([column]).values[Range(0, 4, Periodicity.B)]
+        self.assertIn('incompatible output shape', str(error.exception.__cause__))
+
+    def test_callback_can_retain_values_from_transitive_inputs(self):
+        column = Column()
+        column.shared.open_inputs.extend((pt.period_ordinal + pt.inc).stack)
+        retained = []
+
+        def operate():
+            ancestor = column.inputs[0].inputs[0].values
+            retained.append(ancestor)
+            column.values[:] = ancestor * 3
+
+        column.operate = operate
+        result = (SuppliedColumns([column]) + pt.inc).values[Range(5, 9, Periodicity.B)]
+        gc.collect()
+        np.testing.assert_array_equal(retained[0][:, 0], np.arange(5, 9))
+        np.testing.assert_array_equal(result[:, 0], np.arange(5, 9) * 3 + 1)
+        retained[0][:] = -1
+        np.testing.assert_array_equal(result[:, 0], np.arange(5, 9) * 3 + 1)
+
+    def test_replaced_builtin_column_methods_use_the_bridge(self):
+        column = pt.c(1).stack[0]
+        column.operate = lambda: column.values.fill(8)
+        np.testing.assert_array_equal(SuppliedColumns([column]).values[0], [[8]])
+        column = pt.c(1).stack[0]
+        column.generator = lambda range_, values: values.fill(9)
+        np.testing.assert_array_equal(SuppliedColumns([column]).values[0], [[9]])
+
+    def test_replaced_builtin_range_hook_uses_the_bridge(self):
+        column = (pt.period_ordinal + pt.ravg(3)).stack[0]
+        original = column.set_input_range
+        calls = []
+
+        def hook(inputs):
+            calls.append(True)
+            original(inputs)
+
+        column.set_input_range = hook
+        result = SuppliedColumns([column]).values[Range(10, 20, Periodicity.B)]
+        np.testing.assert_array_equal(result[:, 0], np.arange(9, 19))
+        self.assertEqual(calls, [True])
+
+    def test_custom_range_hook_can_extend_and_reorder_the_graph(self):
+        @dataclass(kw_only=True, eq=False)
+        class EditingColumn(Column):
+            def set_input_range(self, inputs):
+                inputs.reverse()
+                inputs.extend(pt.c(10).stack)
+                for offset, input_ in enumerate(inputs):
+                    input_.set_range(self.range_.expand(-offset))
+
+            def operate(self):
+                first, second, third = self.inputs
+                self.values[:] = first.values - second.values[1:] + third.values[2:]
+
+        column = EditingColumn()
+        column.shared.open_inputs.extend((pt.period_ordinal + pt.c(100)).stack)
+        result = SuppliedColumns([column]).values[Range(10, 14, Periodicity.B)]
+        np.testing.assert_array_equal(result[:, 0], np.arange(100, 96, -1))
+
+    def test_grouped_start_preserves_every_output_column(self):
+        result = (pt.c(1, 2) + pt.set_start(2).cols[:]).values[
+            Range(0, 5, Periodicity.B)
+        ]
+        np.testing.assert_array_equal(
+            result, [[np.nan, np.nan], [np.nan, np.nan], [1, 2], [1, 2], [1, 2]]
+        )
+
+    def test_out_of_range_pandas_padding_initializes_all_columns(self):
+        frame = pd.DataFrame(
+            [[1.0, 2.0], [3.0, 4.0]], index=Periodicity.B[3:5].to_index()
+        )
+        result = pt.from_pandas(frame).values[Range(0, 5, Periodicity.B)]
+        np.testing.assert_array_equal(
+            result, [[np.nan, np.nan]] * 3 + [[1.0, 2.0], [3.0, 4.0]]
+        )
+
+    def test_bottleneck_style_rolling_internals_do_not_raise_numpy_errors(self):
+        frame = pd.DataFrame(
+            [1.0, np.inf, 2.0, 3.0, 4.0], index=Periodicity.B[:5].to_index()
+        )
+        with np.errstate(all='raise'):
+            result = (pt.from_pandas(frame) + pt.rstd(2)).values[:]
+        self.assertTrue(np.all(np.isnan(result)))
+        with np.errstate(all='raise'):
+            np.testing.assert_array_equal(
+                (pt.c(1e308) + pt.cmin).values[Range(0, 4, Periodicity.B)], 1e308
+            )
+            np.testing.assert_array_equal(
+                (pt.c(0, 0) + pt.rcor(3)).values[Range(0, 5, Periodicity.B)], np.nan
+            )
+            self.assertTrue(np.all(np.isinf((pt.c(1e308, 1e308) + pt.add).values[0])))
+
+    def test_numpy_floating_error_policy_and_callback_are_preserved(self):
+        with np.errstate(divide='raise'), self.assertRaises(ValueError) as error:
+            (pt.c(0) + pt.inv).values[0]
+        self.assertIsInstance(error.exception.__cause__, FloatingPointError)
+        events = []
+        previous = np.geterrcall()
+        np.seterrcall(lambda description, flags: events.append((description, flags)))
+        try:
+            with np.errstate(divide='call'):
+                np.testing.assert_array_equal((pt.c(0) + pt.inv).values[0], np.inf)
+        finally:
+            np.seterrcall(previous)
+        self.assertEqual(events, [('divide by zero', 1)])
+
+    def test_cycle_is_reported_without_recursing(self):
+        first, second = Column(header='first'), Column(header='second')
+        first.shared.open_inputs.append(second)
+        second.shared.open_inputs.append(first)
+        with self.assertRaisesRegex(ValueError, 'Cycle'):
+            SuppliedColumns([first]).values[0]
+
+    def test_timestamp_units_match_pandas_for_each_periodicity(self):
+        from pynto.words import Timestamp
+
+        for period in Periodicity:
+            if period is Periodicity.H:
+                continue
+            with self.subTest(period=period):
+                range_ = Range(-20, 80, period)
+                expected = np.empty((len(range_), 1), order='F')
+                Timestamp.generate(range_, expected)
+                np.testing.assert_array_equal(pt.timestamp.values[range_], expected)
+
+    def test_tied_rank_order_matches_existing_numpy_contract(self):
+        data = np.random.default_rng(42).integers(0, 4, size=(5, 40)).astype(float)
+        data[1, 2:5] = np.nan
+        expected = np.full_like(data, np.nan)
+        for row, output in zip(data, expected):
+            valid = ~np.isnan(row)
+            output[valid] = row[valid].argsort().argsort()
+        frame = pd.DataFrame(data, index=Periodicity.B[:5].to_index())
+        np.testing.assert_array_equal(
+            (pt.from_pandas(frame) + pt.rank).values[:], expected
+        )
+
+    def test_replaced_generator_is_not_dispatched_as_a_builtin(self):
+        generator = pt.period_ordinal
+        generator.generator = lambda range_, values: values.fill(42)
+        np.testing.assert_array_equal(generator.values[0], [[42]])
+
+    def test_replaced_word_operate_method_is_called(self):
+        word = pt.id
+        word.operate = lambda stack: stack.clear()
+        self.assertIsNone((pt.c(1) + word).values[0])
+
+    def test_class_replacements_before_first_evaluation_are_not_native_builtins(self):
+        script = """
+import pynto as pt
+from pynto.words import GroupOperatorColumn, Reverse
+
+def operate(self):
+    self.group_values[:] = self.input_values + 40
+
+Reverse.operate = lambda self, stack: None
+GroupOperatorColumn.operate = operate
+assert (pt.c(1, 2) + pt.neg.cols[:] + pt.rev).values[0].tolist() == [[41.0, 42.0]]
+"""
+        result = subprocess.run(
+            [sys.executable, '-c', script],
+            capture_output=True,
+            text=True,
+            env=os.environ
+            | {'PYNTO_DATABASE': 'sqlite', 'PYNTO_SQLITE_PATH': ':memory:'},
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_custom_root_build_stack_override_is_preserved(self):
+        calls = []
+
+        class CustomRoot(Word):
+            def build_stack(self, stack=None):
+                calls.append('build')
+                return pt.c(17).build_stack(stack)
+
+        word = CustomRoot('custom-root', pt.vocabulary.vocab)
+        np.testing.assert_array_equal(word.values[0], [[17]])
+        self.assertEqual(calls, ['build'])
+
+
+class TestNativeDatabase(unittest.TestCase):
+    def setUp(self):
+        self.connection = SQLiteConnection(':memory:')
+        self.client = database.Db(connection=self.connection)
+        client_patch = patch.object(database, '_CLIENT', self.client)
+        client_patch.start()
+        self.addCleanup(self.connection.close)
+        self.addCleanup(client_patch.stop)
+
+    def test_float_sources_are_borrowed_and_requests_deduplicated(self):
+        data = np.arange(1, 17, dtype=float)
+        frame = pd.DataFrame({'a': data}, index=Periodicity.B[:16].to_index())
+        self.client['native'] = frame
+        evaluator = (pt.load('native#a') + pt.load('native#a') + pt.add).values
+        result = evaluator[:]
+        np.testing.assert_array_equal(result[:, 0], data * 2)
+        self.assertEqual(evaluator.stats['unique_requests'], 1)
+        self.assertEqual(evaluator.stats['source_copy_bytes'], 0)
+        self.assertEqual(evaluator.stats['final_copy_bytes'], 0)
+        self.assertGreaterEqual(evaluator.stats['borrowed_bytes'], data.nbytes)
+        result[:] = -1
+        np.testing.assert_array_equal(self.client['native'].to_numpy()[:, 0], data)
+
+    def test_saved_integer_and_boolean_columns_convert_once(self):
+        frame = pd.DataFrame(
+            {
+                'integer': np.array([1, 2**53 + 1, -(2**53) - 1, 4], dtype=np.int64),
+                'boolean': [True, False, False, True],
+            },
+            index=Periodicity.B[:4].to_index(),
+        )
+        self.client['native'] = frame
+        result = pt.load('native').values[:]
+        self.assertEqual(result.dtype, np.float64)
+        np.testing.assert_array_equal(result, frame.to_numpy(dtype=np.float64))
+
+    def test_nonoverlapping_single_boolean_source_does_not_read_its_last_byte(self):
+        self.client['native'] = pd.DataFrame(
+            {'a': [True]}, index=Periodicity.B[:1].to_index()
+        )
+        evaluator = pt.load('native').values
+        np.testing.assert_array_equal(
+            evaluator[Range(2, 4, Periodicity.B)], [[np.nan], [np.nan]]
+        )
+        self.assertEqual(evaluator.stats['unique_requests'], 0)
+
+    def test_truncated_source_is_an_explicit_error(self):
+        self.client['native'] = pd.DataFrame(
+            {'a': [1.0, 2.0]}, index=Periodicity.B[:2].to_index()
+        )
+        with (
+            patch.object(self.connection, '_get_range_now', return_value=b'\0'),
+            self.assertRaisesRegex(ValueError, 'Truncated or corrupt'),
+        ):
+            pt.load('native').values[:]
+
+    def test_saved_subclass_compute_hook_is_preserved(self):
+        calls: list[str] = []
+
+        @dataclass(kw_only=True, eq=False)
+        class CustomSaved(SavedColumn):
+            def compute(self):
+                calls.append('compute')
+                super().compute()
+
+        self.client['native'] = pd.DataFrame(
+            {'a': [1.0, 2.0]}, index=Periodicity.B[:2].to_index()
+        )
+        column = CustomSaved(md=self.client.get_metadata('native')[0])
+        result = SuppliedColumns([column]).values[:]
+        np.testing.assert_array_equal(result, [[1.0], [2.0]])
+        self.assertEqual(calls, ['compute'])
+
+    def test_saved_subclass_cannot_make_native_write_to_a_readonly_buffer(self):
+        @dataclass(kw_only=True, eq=False)
+        class ReadonlySaved(SavedColumn):
+            def compute(self):
+                super().compute()
+                self.group_values.flags.writeable = False
+
+        self.client['native'] = pd.DataFrame(
+            {'a': [1.0, 2.0]}, index=Periodicity.B[:2].to_index()
+        )
+        column = ReadonlySaved(md=self.client.get_metadata('native')[0])
+        with self.assertRaises(ValueError) as error:
+            SuppliedColumns([column]).values[:]
+        self.assertIsInstance(error.exception.__cause__, ValueError)
+
+
+@unittest.skipUnless(
+    os.environ.get('PYNTO_TEST_REDIS') == '1', 'opt-in live Redis test'
+)
+class TestNativeLiveRedis(unittest.TestCase):
+    def test_namespaced_read_write_and_exact_cleanup(self):
+        client = database.Db(**database._redis_kwargs_from_env())
+        self.addCleanup(client.connection._pool.disconnect)
+        key = f'native-test:{uuid.uuid4().hex}'
+        frame = pd.DataFrame(
+            {
+                'float': np.arange(1, 33, dtype=float),
+                'integer': np.arange(1, 33, dtype=np.int64),
+                'boolean': [True, *([False] * 30), True],
+            },
+            index=Periodicity.B[:32].to_index(),
+        )
+        created = []
+        try:
+            with patch.object(database, '_CLIENT', client):
+                client[key] = frame
+                result = (pt.load(key) + pt.inc.cols[:]).values[:]
+                np.testing.assert_array_equal(result, frame.to_numpy(dtype=float) + 1)
+        finally:
+            prefix = client.make_safe(*client.split_key(key))
+            members = client.connection.set_members_by_prefix(database.INDEX, prefix)
+            batch = client.connection.batch()
+            for packed in members:
+                metadata = database.Metadata.unpack(packed)
+                if metadata.key == key:
+                    created.append(metadata.data_key)
+                    batch.delete(metadata.data_key)
+                    batch.remove_set_members(database.INDEX, packed)
+            batch.execute()
+        self.assertEqual(len(created), 3)
+        self.assertFalse(
+            client.connection.set_members_by_prefix(database.INDEX, prefix)
+        )
+        batch = client.connection.batch()
+        for data_key in created:
+            batch.get_range(data_key, 0, -1)
+        self.assertEqual(batch.execute(), [b''] * len(created))
+
+
+if __name__ == '__main__':
+    unittest.main()

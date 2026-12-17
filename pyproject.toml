@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -17,17 +17,36 @@ keywords = ["data analysis", "quantitative", "tabular", "concatenative", "functi
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: C",
     "Operating System :: OS Independent",
 ]
 dependencies = [
     "numpy",
     "pandas",
     "python-dateutil",
-    "bottleneck",
     "redis",
     "hiredis",
     "boto3",
 ]
+
+[project.optional-dependencies]
+dev = ["bottleneck", "build", "ruff", "mypy", "pandas-stubs", "cibuildwheel"]
+
+[tool.setuptools.package-data]
+pynto = ["py.typed", "*.pyi", "_c/*.h", "_c/*-LICENSE.txt"]
+
+[tool.cibuildwheel]
+build = "cp{312,313,314}-*"
+skip = "*-win32 *-manylinux_i686 *-musllinux_*"
+archs = ["native"]
+test-requires = ["bottleneck"]
+test-command = 'python "{project}/tests/run_suite.py"'
+
+[tool.cibuildwheel.windows]
+test-command = 'python "{project}\tests\run_suite.py"'
 
 [project.urls]
 Homepage = "https://github.com/punkbrwstr/pynto"
