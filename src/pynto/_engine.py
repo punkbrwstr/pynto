@@ -24,6 +24,7 @@ from .base import (
     Shared,
     Word,
 )
+from .connection import _storage_error
 from .periods import Period, Periodicity, Range, datelike
 
 if TYPE_CHECKING:
@@ -157,6 +158,36 @@ _column_kinds: dict[type[Column], str] = {
     words.RollingColumn: 'rolling',
     words.GroupOperatorColumn: 'kernel',
 }
+_saved_operate = words.Saved.operate
+
+
+def plain_saved(word: Word) -> bool:
+    return (
+        type(word) is words.Saved
+        and word.called
+        and 'operate' not in vars(word)
+        and type(word).operate is _saved_operate
+        and word.slice_ == slice(-1, 0)
+        and word.filters is None
+        and not word.copy_selected
+        and not word.inverse_selection
+        and not word.discard_excluded
+        and not word.raise_on_empty
+    )
+
+
+def prefetch_saved(
+    db: database.Db, word: Word
+) -> dict[str, list[database.Metadata]] | None:
+    keys: dict[str, None] = {}
+    current: Word | None = word
+    while current is not None and plain_saved(current) and len(keys) < 512:
+        assert isinstance(current, words.Saved)
+        keys[current.key] = None
+        current = current.next_
+    metadata = database._prefetch_metadata(db, list(keys))
+    return None if metadata is None else dict(zip(keys, metadata))
+
 
 _bindings: dict[str, object] = {
     'word_kinds': _word_kinds,
@@ -198,6 +229,10 @@ _bindings: dict[str, object] = {
     'constant_tag': 'constant',
     'compile': re.compile,
     'get_client': database.get_client,
+    'native_source_store': database._native_source_store,
+    'storage_error': _storage_error,
+    'plain_saved': plain_saved,
+    'prefetch_saved': prefetch_saved,
     'column_kinds': _column_kinds,
     'Kernel': Kernel,
     'Range': Range,

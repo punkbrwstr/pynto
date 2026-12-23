@@ -1,4 +1,6 @@
 #include "graph.h"
+#include "storage.h"
+#include "storage_values.h"
 #include <fenv.h>
 #include <math.h>
 
@@ -37,34 +39,89 @@ PyObject *pt_graph_array(PtGraph *graph, PyObject *owner, PtArray array, Py_ssiz
         (Py_ssize_t)array.rows, (Py_ssize_t)array.columns, offset) : NULL;
 }
 
+static PyObject *native_sources(PtGraph *graph, PtStore *store, Py_ssize_t *count)
+{
+    PtStoredColumn *columns = PyMem_Calloc((size_t)graph->request_count, sizeof(*columns));
+    PtStoreRead *reads = PyMem_Calloc((size_t)graph->request_count, sizeof(*reads));
+    PyObject *response = NULL;
+    if (!columns || !reads) { PyErr_NoMemory(); goto done; }
+    for (Py_ssize_t i = 0; i < graph->request_count; ++i) {
+        PtSourceRequest *request = &graph->requests[i];
+        if (!request->expected) continue;
+        if (pt_stored_column(request->metadata, &columns[i]) < 0) goto done;
+        Py_ssize_t offset, expected;
+        int active = pt_stored_read(&columns[i], request->range.start,
+            request->range.stop, &reads[*count], &offset, &expected);
+        if (active < 0) goto done;
+        if (offset != request->offset || expected != request->expected
+            || columns[i].type != request->type) {
+            PyErr_SetString(PyExc_ValueError, "Source metadata changed during request planning");
+            goto done;
+        }
+        *count += active;
+    }
+    response = pt_store_reads(store, reads, *count);
+done:
+    if (columns)
+        for (Py_ssize_t i = 0; i < graph->request_count; ++i)
+            Py_XDECREF(columns[i].key);
+    PyMem_Free(columns); PyMem_Free(reads);
+    return response;
+}
+
+static void storage_error(PtGraph *graph, PyObject *connection)
+{
+    if (!PyErr_ExceptionMatches(PtStorageError)) return;
+    PyObject *error = PyErr_GetRaisedException();
+    PyObject *translate = pt_graph_binding(graph, "storage_error");
+    PyObject *mapped = translate ? PyObject_CallFunctionObjArgs(translate, connection, error, NULL) : NULL;
+    if (mapped && PyExceptionInstance_Check(mapped)) {
+        PyException_SetCause(mapped, Py_NewRef(error));
+        PyErr_SetObject((PyObject *)Py_TYPE(mapped), mapped);
+    } else if (mapped) PyErr_SetString(PyExc_TypeError, "Invalid native storage error mapping");
+    Py_XDECREF(mapped); Py_DECREF(error);
+}
+
 static int fetch_sources(PtGraph *graph)
 {
+    if (stat_integer(graph, "native_storage_requests", 0) < 0) return -1;
     if (!graph->request_count) return 0;
     PyObject *getter = pt_graph_binding(graph, "get_client");
     PyObject *client = getter ? PyObject_CallNoArgs(getter) : NULL;
     PyObject *connection = client ? PyObject_GetAttrString(client, "connection") : NULL;
-    PyObject *batch = connection ? PyObject_CallMethod(connection, "batch", NULL) : NULL;
-    Py_XDECREF(connection);
-    if (!batch) { Py_XDECREF(client); return -1; }
+    PyObject *native_getter = connection ? pt_graph_binding(graph, "native_source_store") : NULL;
+    PyObject *native = native_getter ? PyObject_CallOneArg(native_getter, client) : NULL;
     Py_ssize_t read_count = 0;
-    for (Py_ssize_t i = 0; i < graph->request_count; ++i) {
-        PtSourceRequest *request = &graph->requests[i];
-        if (!request->expected) continue;
-        PyObject *offset = PyObject_CallMethod(client, "_req", "OLLO",
-            request->metadata, (long long)request->range.start,
-            (long long)request->range.stop, batch);
-        if (!offset) { Py_DECREF(batch); Py_DECREF(client); return -1; }
-        Py_ssize_t actual = PyLong_AsSsize_t(offset);
-        Py_DECREF(offset);
-        if (PyErr_Occurred() || actual != request->offset) {
-            if (!PyErr_Occurred())
-                PyErr_SetString(PyExc_ValueError, "Source metadata changed during request planning");
-            Py_DECREF(batch); Py_DECREF(client); return -1;
-        }
-        ++read_count;
+    PyObject *response = NULL;
+    if (native && native != Py_None) {
+        PtStore *store = pt_store_check(native);
+        if (store) response = native_sources(graph, store, &read_count);
+        if (!response) storage_error(graph, connection);
+        else if (stat_integer(graph, "native_storage_requests", read_count) < 0) Py_CLEAR(response);
+    } else if (native) {
+        PyObject *batch = PyObject_CallMethod(connection, "batch", NULL);
+        if (batch)
+            for (Py_ssize_t i = 0; i < graph->request_count; ++i) {
+                PtSourceRequest *request = &graph->requests[i];
+                if (!request->expected) continue;
+                PyObject *offset = PyObject_CallMethod(client, "_req", "OLLO",
+                    request->metadata, (long long)request->range.start,
+                    (long long)request->range.stop, batch);
+                if (!offset) break;
+                Py_ssize_t actual = PyLong_AsSsize_t(offset);
+                Py_DECREF(offset);
+                if (PyErr_Occurred() || actual != request->offset) {
+                    if (!PyErr_Occurred())
+                        PyErr_SetString(PyExc_ValueError, "Source metadata changed during request planning");
+                    break;
+                }
+                ++read_count;
+            }
+        if (batch && !PyErr_Occurred())
+            response = read_count ? PyObject_CallMethod(batch, "execute", NULL) : PyList_New(0);
+        Py_XDECREF(batch);
     }
-    PyObject *response = read_count ? PyObject_CallMethod(batch, "execute", NULL) : PyList_New(0);
-    Py_DECREF(batch); Py_DECREF(client);
+    Py_XDECREF(native); Py_XDECREF(connection); Py_XDECREF(client);
     PyObject *sequence = response ? PySequence_Fast(response, "Invalid database batch response") : NULL;
     Py_XDECREF(response);
     if (!sequence) return -1;
@@ -105,17 +162,7 @@ static double source_value(const unsigned char *data, Py_ssize_t index, int type
 {
     if (type == 'B') return data[index] != 0;
     const unsigned char *p = data + index * 8;
-    uint64_t bits = (uint64_t)p[0] | (uint64_t)p[1] << 8 | (uint64_t)p[2] << 16
-        | (uint64_t)p[3] << 24 | (uint64_t)p[4] << 32 | (uint64_t)p[5] << 40
-        | (uint64_t)p[6] << 48 | (uint64_t)p[7] << 56;
-    if (type == 'N') {
-        int64_t value;
-        memcpy(&value, &bits, sizeof(value));
-        return (double)value;
-    }
-    double value;
-    memcpy(&value, &bits, sizeof(value));
-    return value;
+    return type == 'N' ? (double)pt_storage_i64(p) : pt_storage_f64(p);
 }
 
 static void fill_array(PtArray out, double value)

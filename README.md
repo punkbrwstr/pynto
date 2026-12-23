@@ -103,12 +103,125 @@ the GIL. Plan caching needs invalidation/versioning; fusion, CPU-specific dispat
 parallel scheduling, and a public read-only columnar result API are separate
 design decisions.
 
+### Native Redis and SQLite storage
+
+Database metadata, binary range reads, typed column assembly, writes, deletes,
+and evaluator source I/O now run in C. Redis uses hiredis; SQLite uses libsqlite3
+directly, including prepared statements and incremental BLOB I/O. Pandas input
+and index normalization remain Python. Implementation entry points are in
+`src\pynto\_c\storage_redis.c`, `storage_sqlite.c`, `metadata.c`,
+`database_ops.c`, and `storage_write.c`.
+
+The existing database and connection interfaces remain available:
+
+```python
+import pynto as pt
+
+pt.use_sqlite(path=r"C:\data\pynto.sqlite3")  # also accepts ":memory:"
+# Or: pt.use_redis(host="localhost", port=6379, db=0)
+
+groups = pt.db.get_metadata_many(["prices#close", "prices#open", "prices#close"])
+print(pt.db.connection.stats())
+```
+
+`PYNTO_DATABASE=redis` or `sqlite` selects the backend at import time. Existing
+Redis host/port/password/path settings and `PYNTO_SQLITE_PATH` still work; explicit
+selection avoids ambiguity when both are configured. Selecting a database does
+not switch the Word execution engine, migrate data, or copy data between backends.
+The existing Redis/SQLite copy and sync helpers remain available.
+
+`Db.get_metadata_many(keys)` returns one ordinary list of independently mutable
+Metadata objects per input, preserving input order and duplicates. Missing keys
+raise in input order. Covered/repeated queries are deduplicated and current/legacy
+metadata lookups are sent in bounded groups of at most 512 prefix queries.
+Ingen's MarketWord and MarketIndex use bulk metadata; static whole-hash reads
+deduplicate and pipeline their requests. Financial calculations are unchanged.
+
+Redis keys and records have not migrated: `p2m` still contains packed metadata,
+data keys are `b'p2d:' + UUID.bytes`, and the 270-byte current and 558-byte legacy
+little-endian layouts remain readable. Float64, int64, bool, ordinals, UUIDs, and
+timestamps retain their binary representation. Existing SQLite `data`,
+`set_members`, and `hash_values` tables remain readable. Unsupported schemas fail
+without dropping data; the old destructive schema-replacement behavior is not
+retained. Partial prepends preserve the existing tail, and overwrite input is
+validated before existing records are removed.
+
+`pynto.connection`, `Db.connection`, batches/pipelines, hashes, lexical sets, and
+the public connection methods used by Ingen are retained as thin facades. Custom
+connections, subclasses, replaced methods, and `_req` hooks retain the Python
+compatibility path rather than being bypassed by native evaluation.
+
+Ordinary Redis database traffic uses `transport == "native-hiredis"`. redis-py
+remains for pub/sub, forwarded compatibility methods, and settings outside the
+native transport, such as a custom TLS connection class, RESP3, or decoded
+responses. These settings select `transport == "redis-py"` and expose
+`compatibility_reason`; selection is also logged. There is no supported
+whole-package Python-storage switch and no silent fallback for a missing C
+extension. Installing the Python `hiredis` package is unnecessary.
+
+Redis contexts are pooled without sharing in-flight connections; failed contexts
+are discarded without replaying ambiguous writes. Write batches use MULTI/EXEC,
+whose runtime errors **do not roll back** other successful commands. SQLite
+batches use checked transactions and a per-store lock. Blocking I/O releases
+the GIL. Redis idle pools reset after fork; inherited SQLite handles and Redis
+forks during active I/O are rejected rather than used unsafely.
+
+Contiguous column-major writes avoid a Python `tobytes()` staging copy. Native
+reads retain Redis reply owners or SQLite-owned buffers; SQLite statement pointers
+never escape. A single full-cover column can transfer its read buffer into the
+writable result. Dense multi-column results, padding, dtype/endian conversions,
+and strided writes can require assembly/copies. Socket/RESP processing and SQLite
+internal transfers are not zero-copy. `connection.stats()` reports commands,
+batches, received bytes, I/O time, connections, write/result copies, and borrowed
+result bytes; these counters do not count every library or pandas allocation.
+
+Saved-key metadata prefetch does not cross arbitrary Word/header callbacks.
+Callbacks may replace stored data or UUIDs, so reusing earlier metadata there
+would be incorrect. There is no persistent metadata cache.
+
+**AWS support is removed:** S3, DynamoDB, SQS, their selectors/copy helpers, AWS
+environment selection, and boto3/botocore dependencies are gone. Explicit removed
+backend/message-bus selections fail clearly. Redis messaging remains compatible.
+Migrate any required AWS data using an older release before upgrading.
+
 ### Building and validation
 
 Normal wheel installs need no compiler. Source builds use standard setuptools /
 PEP 517 and require Python development headers plus MSVC C++ Build Tools on
 Windows, GCC/Clang on Linux, or Apple's command-line tools on macOS. Cython,
 CMake, BLAS, OpenMP, and NumPy build headers are not required.
+
+Default wheels statically include hiredis 1.5.1 and SQLite 3.55.0. Default source
+builds compile the pinned sources already in `vendor`; they do not download C
+libraries or require separate hiredis/SQLite installations or pkg-config.
+`vendor\manifest.json` records upstream revisions, archive checksums, and file
+hashes. Hiredis's BSD notice and SQLite's public-domain notice accompany the
+distribution. Verify the pinned inputs offline with:
+
+```powershell
+python tools\verify_vendor.py
+```
+
+System linkage is an explicit opt-in with `PYNTO_USE_SYSTEM_LIBS=1`. On POSIX it
+requires pkg-config entries for hiredis >= 1.2 and SQLite >= 3.34. On Windows,
+provide directories containing `hiredis.h`, `sqlite3.h`, `hiredis.lib`, and
+`sqlite3.lib`, for example:
+
+```powershell
+$env:PYNTO_USE_SYSTEM_LIBS = "1"
+$env:PYNTO_HIREDIS_INCLUDE_DIR = "C:\deps\include\hiredis"
+$env:PYNTO_HIREDIS_LIBRARY_DIR = "C:\deps\lib"
+$env:PYNTO_SQLITE_INCLUDE_DIR = "C:\deps\include"
+$env:PYNTO_SQLITE_LIBRARY_DIR = "C:\deps\lib"
+python -m pip install .
+```
+
+Missing requested files/versions fail instead of silently switching to vendored
+libraries. SQLite must also be thread-safe at runtime. System dynamic libraries,
+if selected, must be available to the OS loader. Changing linkage/sanitizer flags
+in a reused developer build directory requires a forced rebuild or fresh build
+directory. Windows explicit library linkage is smoke-tested separately; the
+Linux system-library CI job uses distribution development packages.
 
 Windows x64 source/wheel installations have been exercised with standard-GIL
 CPython 3.12, 3.13, and 3.14, including clean environments without Bottleneck.
@@ -146,9 +259,9 @@ python benchmarks\run.py --workload amova --ingen-src ..\ingen\src --rows 21 --r
 
 Other workload names are `macro-inputs`, `macro-country`, `macro-eco`,
 `macro-assets`, and `macro-forecast`. The Ingen checkout is a benchmark consumer,
-not a package dependency or rewrite target. Provider downloads and database
-writes are blocked by the harness. It calls workload factories directly, not
-library update jobs.
+not a package dependency; its storage-call batching changes do not rewrite the
+models. Provider downloads and ordinary database writes are blocked by the
+harness. It calls workload factories directly, not library update jobs.
 
 For deterministic comparisons, capture the original implementation's inputs with
 `--repeat 1 --record-reads <reads.json> --snapshot <expected.npz> --output <capture.json>`.
@@ -161,9 +274,35 @@ identical reads. **Captured reads and numeric snapshots contain private financia
 data: keep them outside the repository.** Clock-sensitive queries may require a
 new capture when the evaluation date changes.
 
+`--replay-reads` exercises an opaque Python connection and is useful for Word
+compatibility, but does not measure native storage/evaluator I/O. New format-2
+captures also record request arguments. Use `--replay-sqlite <reads.json>` to seed
+a disposable SQLite database from those exact responses and exercise the trusted
+native path. Seeding checks overlapping ranges and captured responses; an exact
+native read allowlist rejects uncaptured reads, including zero-filled gaps.
+Old format-1 captures remain usable with `--replay-reads` only. Baseline/native
+seeded comparisons can share the format-2 input.
+
+Use `--native-redis` for read-only native Redis measurements and `--compare` to
+check the numeric snapshot. This mode reports actual native storage counters
+without wrapping the database connection and disabling its fast path. Live Redis
+is uncontrolled: a service/source change must not be confused with an
+implementation difference. Harness read-only guards are not a server ACL or a
+security sandbox; use read-only Redis credentials when stronger isolation is
+required.
+
+The separate synthetic storage benchmark writes only unpredictable namespaced
+keys, verifies its results, and checks exact cleanup. SQLite uses a temporary file:
+
+```powershell
+python benchmarks\storage.py --backend sqlite --rows 2048 --columns 256 --repeat 5
+python benchmarks\storage.py --backend redis --rows 2048 --columns 256 --repeat 5
+```
+
 Reports distinguish live/capture/replay I/O, workload import/setup time, factory time,
-evaluation time, individual native stages, transport commands/payloads, process
-RSS, source versions, and native allocation/copy counters. Copies counted by C
+evaluation time, first-call and warmed latency, individual native stages,
+transport commands/payloads, process RSS, source versions, and native
+allocation/copy counters. Copies counted by C
 do not include every NumPy/pandas/custom-callback adapter allocation. In replay,
 "transport" measures local lookup/decoding, not Redis or network performance.
 
@@ -173,7 +312,7 @@ to the requested periods and scopes the forecast's otherwise unrestricted
 750-business-day lookback. The forecast's pandas EW covariance and SciPy CDF
 remain unchanged and must not be attributed to native Pynto kernels.
 
-### Measured results
+### Historical Word-engine results, before native storage
 
 Measurements on Windows x64, Intel Core i7-14700T, CPython 3.13.5, NumPy 2.5.5,
 pandas 3.1.2, and MSVC 19.50 (`/O2 /std:c11 /fp:precise`). The reference is commit
@@ -200,9 +339,9 @@ With live Redis, three-sample Amova medians were **17.575 s reference versus
 timings, not identical-input numerical comparisons: source data changed during
 the investigation, which is why parity uses replay. Roughly 15.8 s remained in
 transport; profiling found 1,151 sequential Ingen market-metadata lookups.
-Batching those lookups is more promising than adding another C Redis client:
-hiredis already parses responses natively. No Ingen calculations or Redis
-transport implementations were changed.
+These measurements identified serial metadata calls as the next bottleneck.
+At this stage Ingen and Redis transport were unchanged; the native-storage
+measurements below include the subsequent batching and transport work.
 
 The 21-row replay used 27,028 specialized tasks, a 116,032-byte scratch/workspace
 arena, and a separate 1,732,752-byte result. Representative counters were
@@ -216,6 +355,64 @@ About 0.069 s of the native scoped forecast's 0.731 s was inside Pynto
 evaluations; the remaining model/pandas/SciPy work limits whole-model gains.
 First-call samples, workload setup, process RSS, and stage details are retained
 in the local JSON reports rather than conflated with these medians.
+
+### Native-storage results
+
+These compare the C Word engine with Python storage at **`413d5ab`**, not the
+older all-Python baseline above, against native storage plus focused Ingen
+batching. The Windows/compiler/Python setup is the same. Both versions consume
+the same fresh captured inputs; values, NaNs, and labels match frozen outputs
+(`rtol=1e-9`, `atol=1e-11`). Seeded SQLite uses five public-call samples. Live Redis
+uses five for macro-country and three for Amova; live timings are separate,
+uncontrolled service/network observations, although their outputs also match.
+
+| Read path | Workload and shape | Python storage median | Native storage median | Exchange groups |
+| --- | --- | ---: | ---: | ---: |
+| Seeded SQLite | Amova, 252 x 10314 | 1.326 s | 0.979 s | 1152 -> 8 |
+| Seeded SQLite | Macro-country, 252 x 160 | 19.33 ms | 24.78 ms | 2 -> 9 |
+| Live Redis | Amova, 252 x 10314 | 17.210 s | 1.082 s | 1152 -> 8 |
+| Live Redis | Macro-country, 252 x 160 | 66.11 ms | 172.79 ms | 2 -> 9 |
+
+Seeded Amova first/warmed times were 1.187/1.396 s before and 0.848/0.993 s after;
+live Amova was 17.442/17.167 s before and 1.278/1.003 s after. Seeded country was
+26.00/19.22 ms before and 24.78/25.82 ms after; live country was 146.67/64.61 ms
+before and 258.04/172.31 ms after. "Warmed" is the median excluding the first call.
+
+Amova's reduction in sequential waits produces about **15.9x** lower median live
+latency and **1.35x** for seeded SQLite. Commands fall from 8,079 to 7,545 and
+received payload from 16.4 MB to 15.2 MB. This is chiefly batching, not a claim
+that replacing a parser alone produces that gain.
+
+**Macro-country regresses.** The previous engine reused metadata across eight
+arbitrary header callbacks. Native storage deliberately rechecks it, because
+callbacks can overwrite a frame and change its UUIDs. That changes exchange
+groups from two to nine and increases payload from 632 KB to 1,010 KB. A
+regression test verifies callback writes are observed. The unsafe cache was not
+restored, and the financial model was not modified to hide the regression.
+
+For context, seeded Amova peak process RSS was approximately 364 -> 372 MiB;
+country was 217 -> 209 MiB. Native storage is not a universal process-memory
+reduction. Reports retain per-evaluation graph/build, source-I/O, execution,
+scratch/result, and copy counters instead of attributing the full public-call
+time to C kernels.
+
+The namespaced 2048 x 256 float64 microbenchmark (4 MiB, five samples) measured:
+
+| Operation | Python SQLite | Native SQLite | Python Redis | Native Redis |
+| --- | ---: | ---: | ---: | ---: |
+| Upsert | 59.90 ms | 52.23 ms | 1087.54 ms | 284.01 ms |
+| Metadata, 272 requested / 256 unique columns | 4.94 ms | 4.45 ms | 3768.74 ms | 28.23 ms |
+| Whole frame read | 11.76 ms | 7.41 ms | 113.81 ms | 204.70 ms |
+| Single column read | 0.66 ms | 0.54 ms | 26.92 ms | 27.13 ms |
+| 256 whole hashes | 2.40 ms | 0.52 ms | 3372.79 ms | 14.12 ms |
+
+Metadata exchange groups fall from 272 to one; native sends 512 current/legacy
+prefix queries after deduplicating repeated keys. Representative native Redis
+metadata phases were 0.12 ms planning, 26.74 ms query/I/O, and 0.57 ms decoding
+and facades; SQLite was 0.10/3.53/0.63 ms. Contiguous writes reported zero staging
+copy bytes, and the single-column read borrowed 16,384 bytes with no result
+assembly copy. The whole-frame Redis microbenchmark regressed; these live
+numbers do not establish a general read-throughput improvement.
 
 ## Reference
 

@@ -10,12 +10,20 @@ import platform
 import statistics
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
-from _support import ReadOnlyConnection, ReadSnapshot, ReplayConnection, process_memory
+from _support import (
+    ReadOnlyConnection,
+    ReadSnapshot,
+    ReplayConnection,
+    SQLiteReplay,
+    native_redis_metrics,
+    process_memory,
+)
 
 import pynto as pt
 from pynto import database
@@ -105,14 +113,21 @@ def main() -> None:
     reads = parser.add_mutually_exclusive_group()
     reads.add_argument('--record-reads', type=Path)
     reads.add_argument('--replay-reads', type=Path)
+    reads.add_argument('--replay-sqlite', type=Path)
+    reads.add_argument('--native-redis', action='store_true')
     args = parser.parse_args()
     if args.rows < 1 or args.repeat < 1:
         parser.error('--rows and --repeat must be positive')
     if args.record_reads and args.repeat != 1:
         parser.error('Capture with --repeat 1; benchmark using --replay-reads')
+    if args.native_redis and args.workload == 'synthetic':
+        parser.error('--native-redis requires an Ingen database workload')
+    if args.native_redis and args.compare_report:
+        parser.error('Live native Redis has no captured metadata fingerprint')
     if (
         args.workload != 'synthetic'
         and not args.replay_reads
+        and not args.replay_sqlite
         and not any(
             os.environ.get(key) for key in ('PYNTO_REDIS_HOST', 'PYNTO_REDIS_PATH')
         )
@@ -121,22 +136,12 @@ def main() -> None:
 
     client = database.get_client() if args.workload != 'synthetic' else None
     original_connection = client.connection if client is not None else None
-    replay = (
-        ReplayConnection(ReadSnapshot.load(args.replay_reads))
-        if args.replay_reads
-        else original_connection
-    )
     capture = ReadSnapshot() if args.record_reads else None
-    connection = ReadOnlyConnection(replay, snapshot=capture)
-    if client is not None:
-        client.connection = connection
-    started = time.perf_counter()
-    factory, scope = _workload(args.workload, args.ingen_src, args.rows)
-    imports_seconds = time.perf_counter() - started
     samples = []
     stats = {}
     evaluations = []
     getitem = pt.base.Evaluator.__getitem__
+    scope = None
 
     def evaluate(evaluator, key):
         if scope is not None and isinstance(key, slice) and key == slice(None):
@@ -151,7 +156,38 @@ def main() -> None:
         )
         return result
 
-    try:
+    with ExitStack() as cleanup:
+        if args.replay_sqlite:
+            replay = cleanup.enter_context(
+                SQLiteReplay(ReadSnapshot.load(args.replay_sqlite))
+            )
+            connection = replay.metrics
+            database_connection = replay.database_connection
+            io_mode = (
+                'native-sqlite-replay' if replay.native else 'python-sqlite-replay'
+            )
+        elif args.native_redis:
+            connection = native_redis_metrics(original_connection)
+            database_connection = connection.database_connection
+            cleanup.callback(database_connection.close)
+            io_mode = 'native-redis-live'
+        else:
+            replay = (
+                ReplayConnection(ReadSnapshot.load(args.replay_reads))
+                if args.replay_reads
+                else original_connection
+            )
+            connection = ReadOnlyConnection(replay, snapshot=capture)
+            database_connection = connection
+            io_mode = (
+                'replay' if args.replay_reads else 'capture' if capture else 'live'
+            )
+        if client is not None:
+            client.connection = database_connection
+            cleanup.callback(setattr, client, 'connection', original_connection)
+        started = time.perf_counter()
+        factory, scope = _workload(args.workload, args.ingen_src, args.rows)
+        imports_seconds = time.perf_counter() - started
         with patch.object(pt.base.Evaluator, '__getitem__', evaluate):
             for _ in range(args.repeat):
                 np.random.seed(0)
@@ -179,9 +215,6 @@ def main() -> None:
                         'memory_after': process_memory(),
                     }
                 )
-    finally:
-        if client is not None:
-            client.connection = original_connection
     if capture is not None:
         capture.save(args.record_reads)
     if not isinstance(result, pd.DataFrame):
@@ -220,13 +253,24 @@ def main() -> None:
         if scope is not None
         else f'last {args.rows} source periods',
         'metadata_sha256': connection.fingerprint(),
-        'metadata_queries': len(connection.versions),
-        'io_mode': 'replay' if args.replay_reads else 'capture' if capture else 'live',
+        'metadata_queries': len(connection.versions)
+        if connection.versions is not None
+        else None,
+        'io_mode': io_mode,
+        'storage_versions': getattr(
+            getattr(pt, '_native', None), 'storage_versions', None
+        ),
         'imports_seconds': imports_seconds,
         'samples': samples,
         'median_seconds': statistics.median(
             sample['total_seconds'] for sample in samples
         ),
+        'first_call_seconds': samples[0]['total_seconds'],
+        'warmed_median_seconds': statistics.median(
+            sample['total_seconds'] for sample in samples[1:]
+        )
+        if len(samples) > 1
+        else None,
         'native_stats': stats,
     }
     text = json.dumps(report, indent=2)

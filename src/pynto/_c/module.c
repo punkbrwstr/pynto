@@ -1,5 +1,6 @@
 #include "core.h"
 #include "graph.h"
+#include "storage.h"
 #include <fenv.h>
 
 PyObject *pt_apply(PyObject *module, PyObject *args)
@@ -108,5 +109,8 @@ PyMODINIT_FUNC PyInit__native(void)
     PyObject *module = PyModule_Create(&definition);
     if (module && PyModule_AddObjectRef(module, "Graph", (PyObject *)&PtGraphType) < 0)
         Py_CLEAR(module);
+    if (module && pt_storage_init(module) < 0) Py_CLEAR(module);
+    if (module && pt_metadata_init(module) < 0) Py_CLEAR(module);
+    if (module && pt_database_init(module) < 0) Py_CLEAR(module);
     return module;
 }

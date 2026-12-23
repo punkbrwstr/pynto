@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gc
 import os
+import sqlite3
 import subprocess
 import sys
 import unittest
@@ -458,11 +459,86 @@ class TestNativeDatabase(unittest.TestCase):
         result = evaluator[:]
         np.testing.assert_array_equal(result[:, 0], data * 2)
         self.assertEqual(evaluator.stats['unique_requests'], 1)
+        self.assertEqual(evaluator.stats['native_storage_requests'], 1)
         self.assertEqual(evaluator.stats['source_copy_bytes'], 0)
         self.assertEqual(evaluator.stats['final_copy_bytes'], 0)
         self.assertGreaterEqual(evaluator.stats['borrowed_bytes'], data.nbytes)
         result[:] = -1
         np.testing.assert_array_equal(self.client['native'].to_numpy()[:, 0], data)
+
+    def test_native_reads_preserve_replaced_request_and_batch_methods(self):
+        self.client['native'] = pd.DataFrame(
+            {'a': [1.0, 2.0]}, index=Periodicity.B[:2].to_index()
+        )
+        for owner, name in ((self.client, '_req'), (self.connection, 'batch')):
+            with (
+                self.subTest(method=name),
+                patch.object(owner, name, wraps=getattr(owner, name)) as hook,
+            ):
+                evaluator = pt.load('native').values
+                np.testing.assert_array_equal(evaluator[:], [[1.0], [2.0]])
+                self.assertEqual(evaluator.stats['native_storage_requests'], 0)
+                hook.assert_called()
+
+    def test_consecutive_saved_words_batch_metadata_without_crossing_callbacks(self):
+        frame = pd.DataFrame({'a': [1.0, 2.0]}, index=Periodicity.B[:2].to_index())
+        self.client['first'] = frame
+        self.client['second'] = frame * 2
+        self.connection.stats(reset=True)
+        result = (pt.load('first') + pt.load('second')).values[:]
+        np.testing.assert_array_equal(result, [[1.0, 2.0], [2.0, 4.0]])
+        self.assertEqual(self.connection.stats()['batches'], 2)
+
+        client = self.client
+
+        class Rewrite(Word):
+            def operate(self, stack: list[Column]) -> None:
+                stack.clear()
+                client['first', True] = frame * 3
+
+        result = (
+            pt.load('first')
+            + Rewrite('rewrite', pt.vocabulary.vocab)
+            + pt.load('first')
+        ).values[:]
+        np.testing.assert_array_equal(result, [[3.0], [6.0]])
+
+    def test_prefetch_defers_missing_key_until_its_word_is_executed(self):
+        self.client['native'] = pd.DataFrame(
+            {'a': [1.0]}, index=Periodicity.B[:1].to_index()
+        )
+        stack: list[Column] = []
+        with self.assertRaisesRegex(KeyError, 'missing'):
+            _native.build_stack(
+                pt.load('native') + pt.load('missing'), stack, _engine._bindings
+            )
+        self.assertEqual(len(stack), 1)
+        self.assertEqual(stack[0].header, 'a')
+
+    def test_header_callbacks_invalidate_saved_metadata_before_the_next_load(self):
+        frame = pd.DataFrame({'a': [1.0, 2.0]}, index=Periodicity.B[:2].to_index())
+        self.client['native'] = frame
+
+        def rewrite(header):
+            self.client['native', True] = frame * 3
+            return header
+
+        result = (
+            pt.load('native')
+            + pt.happly(rewrite)
+            + pt.load('native')
+            + pt.keep.cols[-1]
+        ).values[:]
+        np.testing.assert_array_equal(result, [[3.0], [6.0]])
+
+    def test_native_source_errors_keep_sqlite_exception_categories(self):
+        self.client['native'] = pd.DataFrame(
+            {'a': [1.0]}, index=Periodicity.B[:1].to_index()
+        )
+        column = SavedColumn(md=self.client.get_metadata('native')[0])
+        self.connection.close()
+        with self.assertRaises(sqlite3.ProgrammingError):
+            SuppliedColumns([column]).values[:]
 
     def test_saved_integer_and_boolean_columns_convert_once(self):
         frame = pd.DataFrame(
@@ -491,10 +567,12 @@ class TestNativeDatabase(unittest.TestCase):
         self.client['native'] = pd.DataFrame(
             {'a': [1.0, 2.0]}, index=Periodicity.B[:2].to_index()
         )
-        with (
-            patch.object(self.connection, '_get_range_now', return_value=b'\0'),
-            self.assertRaisesRegex(ValueError, 'Truncated or corrupt'),
-        ):
+        metadata = self.client.get_metadata('native')[0]
+        batch = self.connection.batch()
+        batch.delete(metadata.data_key)
+        batch.set_range(metadata.data_key, 0, b'\0')
+        batch.execute()
+        with self.assertRaisesRegex(ValueError, 'Truncated or corrupt'):
             pt.load('native').values[:]
 
     def test_saved_subclass_compute_hook_is_preserved(self):
@@ -536,7 +614,7 @@ class TestNativeDatabase(unittest.TestCase):
 class TestNativeLiveRedis(unittest.TestCase):
     def test_namespaced_read_write_and_exact_cleanup(self):
         client = database.Db(**database._redis_kwargs_from_env())
-        self.addCleanup(client.connection._pool.disconnect)
+        self.addCleanup(client.connection.close)
         key = f'native-test:{uuid.uuid4().hex}'
         frame = pd.DataFrame(
             {

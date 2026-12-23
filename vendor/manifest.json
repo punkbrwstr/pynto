@@ -1,0 +1,43 @@
+{
+  "hiredis": {
+    "version": "1.5.1",
+    "source": "https://codeload.github.com/redis/hiredis/zip/644e39907c7722a992a51e54f892f4d416a910bd",
+    "archive_sha256": "cb339cd1d52bf35bcfda22a1648b41f56585b3e7c118c6fdf4c3b5fac35c3e21",
+    "archive_sha3_256": "ff0218e94547e37c6cace01058352bd280406c42f3b527a830ea5a6569e0781e",
+    "files_sha256": {
+      "COPYING": "dca05ce8fc87a8261783b4aed0deef8becc9350b6aa770bc714d0c1833b896eb",
+      "alloc.c": "7c35dc4905d2d00921207f18905558bb9aff8663358ac8f4ceac30dcd1252f88",
+      "alloc.h": "b4b8e85d075838306560a7a9c3256afa86015269e227290dc294df7cf4d259ce",
+      "async.c": "ede2a8f019d3b372d16409e40c3174dc8dceaf8eb3fc0924fc84f362eee632fb",
+      "async.h": "d0cc2dd4a746ea12af8d74bcfff943cbec83dce3770de8d3909ce6978e53f328",
+      "async_private.h": "1dab90250c9c78cc88ce9744a062e496fd4d4a507bf83387b6c9b4d6c95d2f98",
+      "dict.h": "5aa2b5e4479e5578cef20b84b1dfca0d5c4fe1a866052d732458f032ed07b3e1",
+      "dict.c": "3d03513f88eca566db6f6c49b79c2b7bb20481ad1b8afda7e28903dc889f825a",
+      "ffc.h": "1df02f4a22e28ad8057c7c64a82b4bf3e9e30b405cc64252acab1fe591760868",
+      "fmacros.h": "2898a5dc6e80dd0514511dfa717d7a5f56dda242115f77b82930fe133db20ec7",
+      "hiredis.c": "d0a55d5673d37304484518d5f6ea32683020177ff069510d3bd43a8cba86fc74",
+      "hiredis.h": "bfbd8bfe2f1895e0944cb943bb7596b02f6a7914d2009c30174800abd4742b60",
+      "hiredis_ssl.h": "a02ca9c1400c128e14fb708da496b232a9cf36897ca685cac1d5756bd05c56b0",
+      "net.c": "fe1a19bc4adfe3680ce4d6976aac96877e5f966647db87eb97daec81e57730f5",
+      "net.h": "083e63016b5e7fc37674be8fe13b5f246a2664ae2d56b0288685609928fd3e4e",
+      "read.c": "78c5dc06dd53414a1deabfcef5528ea2b339e02fc66763e61e60e599daecb844",
+      "read.h": "c7a3bcd40e29ea00a6fa6ed08766fa2018601f9c27707ce211177c5fb362ced0",
+      "sds.c": "52eb0d2158ac355315082e60fbe0cfd816792f404cd716f18cce0b095140be5d",
+      "sds.h": "eb2383c4ddb58991e3429614673b1787a8302a3465883e234f004f0d8368f7fd",
+      "sdsalloc.h": "894bc4ed039c744bf701e7eb9d5954e21b4633a15bf3258a0d6231e5b12071f1",
+      "sockcompat.c": "11c57477a67bcf66f3e3944156e72bd686e9b515134fa9b2b0c4f5121a721570",
+      "sockcompat.h": "dc9d2ec2c4dabcb0e464fe72454ca6e8e58ff66d9dcd7f254d9465c97707715a",
+      "win32.h": "6c6708013b7368b1033db694169ed3235a357314b09bde08771aa80231221211"
+    }
+  },
+  "sqlite": {
+    "version": "3.55.0",
+    "source": "https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip",
+    "archive_sha256": "c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782",
+    "archive_sha3_256": "d1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214",
+    "files_sha256": {
+      "sqlite3.c": "d16663a4682aed21b2e595c68d94758b94c1efba655636093cf18f12b4c1df5a",
+      "sqlite3.h": "40f64c4288bb9ec835d5f8926bfcbb610e715af625d4041a4d82beaaa3945ed6"
+    }
+  }
+}

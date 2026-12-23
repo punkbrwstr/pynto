@@ -592,6 +592,13 @@ static int generator_word(WordBuilder *builder, const char *kind,
 
 static int saved_word(WordBuilder *builder, PyObject *word, PyObject *stack)
 {
+    PyObject *predicate = binding(builder, "plain_saved");
+    PyObject *plain = predicate ? PyObject_CallOneArg(predicate, word) : NULL;
+    if (!plain) return -1;
+    int trusted = PyObject_IsTrue(plain);
+    Py_DECREF(plain);
+    if (trusted < 0) return -1;
+    if (!trusted) PyDict_Clear(builder->metadata);
     PyObject *key = PyObject_GetAttrString(word, "key");
     if (!key) return -1;
     PyObject *metadata = PyDict_GetItemWithError(builder->metadata, key);
@@ -599,12 +606,25 @@ static int saved_word(WordBuilder *builder, PyObject *word, PyObject *stack)
     else if (!PyErr_Occurred()) {
         PyObject *getter = binding(builder, "get_client");
         PyObject *client = getter ? PyObject_CallNoArgs(getter) : NULL;
-        metadata = client ? PyObject_CallMethod(client, "get_metadata", "O", key) : NULL;
+        if (client && trusted) {
+            PyObject *prefetch = binding(builder, "prefetch_saved");
+            PyObject *cache = prefetch ? PyObject_CallFunctionObjArgs(prefetch, client, word, NULL) : NULL;
+            if (cache && cache != Py_None && PyDict_Update(builder->metadata, cache) < 0)
+                Py_CLEAR(cache);
+            if (cache) metadata = Py_XNewRef(PyDict_GetItemWithError(builder->metadata, key));
+            Py_XDECREF(cache);
+        }
+        if (client && !metadata && !PyErr_Occurred())
+            metadata = PyObject_CallMethod(client, "get_metadata", "O", key);
         Py_XDECREF(client);
         if (metadata && PyDict_SetItem(builder->metadata, key, metadata) < 0) Py_CLEAR(metadata);
     }
+    if (metadata && PySequence_Size(metadata) == 0) {
+        PyErr_Format(PyExc_KeyError, "Db key '%U' not found", key);
+        Py_CLEAR(metadata);
+    }
     Py_DECREF(key);
-    if (!metadata) return -1;
+    if (!metadata || PyErr_Occurred()) { Py_XDECREF(metadata); return -1; }
     PyObject *kwargs = PyDict_New();
     if (!kwargs) { Py_DECREF(metadata); return -1; }
     Py_ssize_t count = PySequence_Size(metadata);
@@ -899,6 +919,7 @@ PyObject *pt_build_stack(PyObject *module, PyObject *args)
             int called = truth_attr(word, "called");
             if (called < 0) { error = -1; break; }
             if (!called) {
+                PyDict_Clear(builder.metadata);
                 PyObject *result = PyObject_CallNoArgs(word);
                 if (!result) { error = -1; break; }
                 Py_DECREF(result);
@@ -925,6 +946,7 @@ PyObject *pt_build_stack(PyObject *module, PyObject *args)
             if (!selected || !next || !kinds || PyErr_Occurred()) {
                 Py_XDECREF(selected); Py_XDECREF(next); error = -1; break;
             }
+            if (!kind || strcmp(kind, "saved")) PyDict_Clear(builder.metadata);
             int control = kind && (!strcmp(kind, "call") || !strcmp(kind, "map")
                 || !strcmp(kind, "repeat") || !strcmp(kind, "cleave")
                 || !strcmp(kind, "hmap") || !strncmp(kind, "if", 2));

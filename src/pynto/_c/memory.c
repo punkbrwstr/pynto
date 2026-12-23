@@ -1,4 +1,5 @@
 #include "graph.h"
+#include "storage_values.h"
 #include <limits.h>
 
 typedef struct { Py_ssize_t offset, size; } FreeBlock;
@@ -16,12 +17,6 @@ static int aligned_size(Py_ssize_t size, Py_ssize_t *aligned)
 static int is_callback(PtGraphNode *node)
 {
     return node->kind == PN_CALLBACK || node->kind == PN_GENERATOR || node->custom_compute;
-}
-
-static int host_little_endian(void)
-{
-    const uint16_t one = 1;
-    return *(const unsigned char *)&one;
 }
 
 static int source_requests(PtGraph *graph)
@@ -142,7 +137,7 @@ int pt_graph_allocate(PtGraph *graph)
             && root_counts[index] == node->column_count && !is_callback(node);
         if (task->direct) task->offset = first_roots[index] * rows * (Py_ssize_t)sizeof(double);
         if (!task->direct && !task->pinned) {
-            if (node->kind == PN_SAVED && node->source_type == 'F' && host_little_endian()
+            if (node->kind == PN_SAVED && node->source_type == 'F' && pt_storage_little_endian()
                 && task->range.periodicity == node->source_range.periodicity
                 && task->range.start >= node->source_range.start
                 && task->range.stop <= node->source_range.stop && task_rows)

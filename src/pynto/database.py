@@ -6,7 +6,8 @@ import os
 import re
 import struct
 import uuid
-from dataclasses import dataclass, field
+from collections.abc import Buffer, Iterable, Sequence
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from operator import attrgetter
 from typing import Any
@@ -14,13 +15,16 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from . import _native
+from ._kernels import handle_errors
 from .connection import (
     Batch,
     Connection,
-    DynamoDBConnection,
     RedisConnection,
-    S3Connection,
     SQLiteConnection,
+    _native_call,
+    _native_store,
+    _prefix_command,
 )
 from .periods import Periodicity, Range
 
@@ -45,20 +49,17 @@ def get_client() -> Db:
     # if not '_CLIENT' in globals():
     if _CLIENT is None:
         database = os.environ.get('PYNTO_DATABASE', '').lower()
+        if database not in ('', 'redis', 'sqlite'):
+            raise ValueError(
+                f'Unsupported PYNTO_DATABASE={database!r}; use redis or sqlite. '
+                'S3 and DynamoDB support has been removed.'
+            )
         if database == 'redis':
             _CLIENT = Db(**_redis_kwargs_from_env())
-        elif database == 's3':
-            _CLIENT = Db(connection=S3Connection())
-        elif database == 'dynamodb':
-            _CLIENT = Db(connection=DynamoDBConnection())
         elif database == 'sqlite':
             _CLIENT = Db(connection=SQLiteConnection())
         elif _has_redis_env():
             _CLIENT = Db(**_redis_kwargs_from_env())
-        elif _has_s3_env():
-            _CLIENT = Db(connection=S3Connection())
-        elif _has_dynamodb_env():
-            _CLIENT = Db(connection=DynamoDBConnection())
         elif _has_sqlite_env():
             _CLIENT = Db(connection=SQLiteConnection())
         else:
@@ -76,14 +77,6 @@ def use_redis(**kwargs: Any) -> Db:
     args = _redis_kwargs_from_env()
     args.update(kwargs)
     return set_client(RedisConnection(**args))
-
-
-def use_s3(**kwargs: Any) -> Db:
-    return set_client(S3Connection(**kwargs))
-
-
-def use_dynamodb(**kwargs: Any) -> Db:
-    return set_client(DynamoDBConnection(**kwargs))
 
 
 def use_sqlite(**kwargs: Any) -> Db:
@@ -106,102 +99,6 @@ def sync_data(
     auxiliary_prefix: str | None = None,
 ) -> SyncResult:
     return _sync_data(_as_db(source), _as_db(destination), clear, auxiliary_prefix)
-
-
-def copy_redis_to_s3(
-    clear: bool = False, auxiliary_prefix: str | None = None
-) -> None:
-    logger.info('Copying pynto data from Redis to S3')
-    copy_data(
-        Db(connection=RedisConnection(**_redis_kwargs_from_env())),
-        Db(connection=S3Connection()),
-        clear,
-        auxiliary_prefix,
-    )
-
-
-def sync_redis_to_s3(
-    clear: bool = False, auxiliary_prefix: str | None = None
-) -> SyncResult:
-    logger.info('Syncing pynto data from Redis to S3')
-    return sync_data(
-        Db(connection=RedisConnection(**_redis_kwargs_from_env())),
-        Db(connection=S3Connection()),
-        clear,
-        auxiliary_prefix,
-    )
-
-
-def copy_s3_to_redis(
-    clear: bool = False, auxiliary_prefix: str | None = None
-) -> None:
-    logger.info('Copying pynto data from S3 to Redis')
-    copy_data(
-        Db(connection=S3Connection()),
-        Db(connection=RedisConnection(**_redis_kwargs_from_env())),
-        clear,
-        auxiliary_prefix,
-    )
-
-
-def sync_s3_to_redis(
-    clear: bool = False, auxiliary_prefix: str | None = None
-) -> SyncResult:
-    logger.info('Syncing pynto data from S3 to Redis')
-    return sync_data(
-        Db(connection=S3Connection()),
-        Db(connection=RedisConnection(**_redis_kwargs_from_env())),
-        clear,
-        auxiliary_prefix,
-    )
-
-
-def copy_redis_to_dynamodb(
-    clear: bool = False, auxiliary_prefix: str | None = None
-) -> None:
-    logger.info('Copying pynto data from Redis to DynamoDB')
-    copy_data(
-        Db(connection=RedisConnection(**_redis_kwargs_from_env())),
-        Db(connection=DynamoDBConnection()),
-        clear,
-        auxiliary_prefix,
-    )
-
-
-def sync_redis_to_dynamodb(
-    clear: bool = False, auxiliary_prefix: str | None = None
-) -> SyncResult:
-    logger.info('Syncing pynto data from Redis to DynamoDB')
-    return sync_data(
-        Db(connection=RedisConnection(**_redis_kwargs_from_env())),
-        Db(connection=DynamoDBConnection()),
-        clear,
-        auxiliary_prefix,
-    )
-
-
-def copy_dynamodb_to_redis(
-    clear: bool = False, auxiliary_prefix: str | None = None
-) -> None:
-    logger.info('Copying pynto data from DynamoDB to Redis')
-    copy_data(
-        Db(connection=DynamoDBConnection()),
-        Db(connection=RedisConnection(**_redis_kwargs_from_env())),
-        clear,
-        auxiliary_prefix,
-    )
-
-
-def sync_dynamodb_to_redis(
-    clear: bool = False, auxiliary_prefix: str | None = None
-) -> SyncResult:
-    logger.info('Syncing pynto data from DynamoDB to Redis')
-    return sync_data(
-        Db(connection=DynamoDBConnection()),
-        Db(connection=RedisConnection(**_redis_kwargs_from_env())),
-        clear,
-        auxiliary_prefix,
-    )
 
 
 def copy_redis_to_sqlite(
@@ -294,7 +191,9 @@ def _copy_data(
         destination.delete_all()
         logger.info('Destination cleared')
     if auxiliary_prefix is not None:
-        _copy_auxiliary_data(source.connection, destination.connection, auxiliary_prefix)
+        _copy_auxiliary_data(
+            source.connection, destination.connection, auxiliary_prefix
+        )
     keys = source.keys()
     total = len(keys)
     logger.info('Found %s source frames to copy', total)
@@ -323,7 +222,9 @@ def _sync_data(
         destination.delete_all()
         logger.info('Destination cleared')
     if auxiliary_prefix is not None:
-        _copy_auxiliary_data(source.connection, destination.connection, auxiliary_prefix)
+        _copy_auxiliary_data(
+            source.connection, destination.connection, auxiliary_prefix
+        )
     keys = source.keys()
     total = len(keys)
     result = SyncResult(frames_seen=total)
@@ -370,8 +271,7 @@ def _sync_frame(
         return
 
     destination_by_header = {
-        (md.col_header, md.row_header): (md, packed)
-        for md, packed in destination_mds
+        (md.col_header, md.row_header): (md, packed) for md, packed in destination_mds
     }
     copied = 0
     appended = 0
@@ -442,17 +342,32 @@ def _sync_frame(
     )
 
 
-def _get_metadata_with_packed(db: Db, key: str) -> list[tuple[Metadata, bytes]]:
-    safe_key = db.make_safe(*db.split_key(key))
-    packed_members = db.connection.set_members_by_prefix(INDEX, safe_key)
-    if not packed_members:
+def _get_metadata_with_packed(db: Db, key: str) -> list[tuple[Metadata, Buffer]]:
+    result = db._metadata_records(key)
+    if not result:
         raise KeyError(f"Db key '{key}' not found")
-    result = [(Metadata.unpack(packed), packed) for packed in packed_members]
     result.sort(key=lambda item: item[0].ordinal)
     return result
 
 
 def _copy_series_data(source: Db, destination: Db, md: Metadata) -> None:
+    source_store = _native_store(source.connection, ('get',))
+    destination_store = _native_store(destination.connection, ('batch',))
+    if source_store is not None and destination_store is not None:
+        _native_call(
+            destination.connection,
+            _native.transfer_column,
+            source_store,
+            destination_store,
+            md,
+            md.start,
+            md.stop,
+            md.data_key,
+            0,
+            None,
+            md.pack(keep_timestamp=True),
+        )
+        return
     data = source.connection.get(md.data_key)
     batch = destination.connection.batch()
     batch.set_range(md.data_key, 0, data)
@@ -465,8 +380,26 @@ def _append_series_data(
     destination: Db,
     source_md: Metadata,
     destination_md: Metadata,
-    destination_packed: bytes,
+    destination_packed: Buffer,
 ) -> None:
+    source_store = _native_store(source.connection, ('batch',))
+    destination_store = _native_store(destination.connection, ('batch',))
+    if source_store is not None and destination_store is not None:
+        _native_call(
+            destination.connection,
+            _native.transfer_column,
+            source_store,
+            destination_store,
+            source_md,
+            destination_md.stop,
+            source_md.stop,
+            destination_md.data_key,
+            (destination_md.stop - destination_md.start) * destination_md.type_.length,
+            destination_packed,
+            replace(destination_md, stop=source_md.stop).pack(),
+        )
+        destination_md.stop = source_md.stop
+        return
     batch = source.connection.batch()
     batch.get_range(
         source_md.data_key,
@@ -481,7 +414,7 @@ def _append_series_data(
         data,
     )
     destination_md.stop = source_md.stop
-    destination_batch.remove_set_members(INDEX, destination_packed)
+    destination_batch.remove_set_members(INDEX, bytes(destination_packed))
     destination_batch.add_set_members(INDEX, [destination_md.pack()])
     destination_batch.execute()
 
@@ -519,8 +452,7 @@ def _copy_auxiliary_data(
     )
     for count, key in enumerate(hash_keys, start=1):
         mapping = {
-            field.decode(): value
-            for field, value in source.hgetall(key).items()
+            field.decode(): value for field, value in source.hgetall(key).items()
         }
         if mapping:
             destination.hmset(key, mapping)
@@ -557,10 +489,6 @@ def _as_db(database: Db | Connection) -> Db:
     return Db(connection=database)
 
 
-def _has_s3_env() -> bool:
-    return 'PYNTO_S3_BUCKET' in os.environ
-
-
 def _has_redis_env() -> bool:
     return any(
         name in os.environ
@@ -570,13 +498,6 @@ def _has_redis_env() -> bool:
             'PYNTO_REDIS_HOST',
             'PYNTO_REDIS_PORT',
         )
-    )
-
-
-def _has_dynamodb_env() -> bool:
-    return any(
-        name in os.environ
-        for name in ('PYNTO_DYNAMODB_DATA_TABLE', 'PYNTO_DYNAMODB_SET_TABLE')
     )
 
 
@@ -614,6 +535,33 @@ def _check_dups(index: np.ndarray, type_: str = 'column') -> np.ndarray:
             f'Duplicate {type_} name{"s: " + str(dups) if len(dups) > 1 else ": " + str(dups[0])}'
         )
     return index
+
+
+def _assignment_series(
+    pandas: pd.Series | pd.DataFrame, column: str | None, row: str | None
+) -> list[tuple[str, str, pd.Series]]:
+    assert column is None or isinstance(pandas, pd.Series) or pandas.shape[1] == 1, (
+        'Can only assign one column to a specific column key'
+    )
+    if isinstance(pandas, pd.Series):
+        return [(column or pandas.name or '', row or '', pandas)]  # type: ignore[list-item]
+    columns = _check_dups(pandas.columns.values)
+    if not isinstance(pandas.index, pd.MultiIndex):
+        return [
+            (column or str(header), '', series) for header, series in pandas.items()
+        ]
+    assert len(pandas.index.levels) == 2, 'Too many axes.'
+    rows = _check_dups(
+        np.array(list(pandas.index.get_level_values(1).unique())), 'Rows'
+    )
+    index = pandas.index.remove_unused_levels().levels[0]
+    flat = pandas.values.reshape(len(index), len(columns) * len(rows))
+    return [
+        (str(col), str(row), pd.Series(flat[:, i], index=index))
+        for i, (row, col) in enumerate(
+            zip(np.repeat(rows, len(columns)), np.tile(columns, len(rows)))
+        )
+    ]
 
 
 @dataclass
@@ -662,28 +610,20 @@ class Metadata(Range):
         return Range(self.start, self.stop, self.periodicity)
 
     def pack(self, keep_timestamp: bool = False) -> bytes:
-        key = self._pack_string(self.key, KEY_LENGTH, 'key')
-        col_header = self._pack_string(
-            self.col_header, COL_HEADER_LENGTH, 'col_header'
-        )
-        row_header = self._pack_string(
-            self.row_header, ROW_HEADER_LENGTH, 'row_header'
-        )
         update = (
             self.update_timestamp.timestamp()
             if keep_timestamp
             else datetime.datetime.now(datetime.UTC).timestamp()
         )
-        return struct.pack(
-            METADATA_FORMAT,
-            key,
-            col_header,
-            row_header,
+        return _native.metadata_pack(
+            self.key,
+            self.col_header,
+            self.row_header,
             self.ordinal,
             self.start,
             self.stop,
-            self.periodicity.code.encode(),
-            self.type_.name.encode(),
+            self.periodicity.code,
+            self.type_.name,
             self.create_timestamp.timestamp(),
             update,
             self.id_.bytes,
@@ -700,12 +640,12 @@ class Metadata(Range):
 
     @classmethod
     def unpack(cls, bytes_: bytes) -> Metadata:
-        if len(bytes_) == METADATA_SIZE:
-            metadata_format = METADATA_FORMAT
-        elif len(bytes_) == OLD_METADATA_SIZE:
-            metadata_format = OLD_METADATA_FORMAT
-        else:
-            raise ValueError(f'Unsupported metadata size: {len(bytes_)} bytes')
+        return cls._from_native(_native.metadata_unpack(bytes_))
+
+    @classmethod
+    def _from_native(
+        cls, fields: tuple[str, str, str, int, int, int, str, str, float, float, bytes]
+    ) -> Metadata:
         (
             key,
             col_header,
@@ -718,16 +658,16 @@ class Metadata(Range):
             create,
             update,
             id_,
-        ) = struct.unpack(metadata_format, bytes_)
+        ) = fields
         return cls(
             start,
             stop,
-            Periodicity[per.decode()],
-            DataType[typ.decode()],
-            key.decode().strip('\x00'),
+            Periodicity[per],
+            DataType[typ],
+            key,
             ordinal,
-            col_header.decode().strip('\x00'),
-            row_header.decode().strip('\x00'),
+            col_header,
+            row_header,
             uuid.UUID(bytes=id_),
             datetime.datetime.fromtimestamp(create),
             datetime.datetime.fromtimestamp(update),
@@ -735,9 +675,7 @@ class Metadata(Range):
 
 
 class Db:
-    def __init__(
-        self, *, connection: Connection | None = None, **kwargs: Any
-    ) -> None:
+    def __init__(self, *, connection: Connection | None = None, **kwargs: Any) -> None:
         self.connection: Connection = connection or RedisConnection(**kwargs)
 
     def split_key(self, key: str) -> tuple[str, str | None, str | None]:
@@ -764,40 +702,75 @@ class Db:
         return key.decode()
 
     def get_metadata(self, key: str) -> list[Metadata]:
-        k = self.make_safe(*self.split_key(key))
-        mds = [
-            Metadata.unpack(p)
-            for p in self.connection.set_members_by_prefix(INDEX, k)
+        return self.get_metadata_many([key])[0]
+
+    def get_metadata_many(self, keys: Iterable[str]) -> list[list[Metadata]]:
+        requested = list(keys)
+        if (
+            'get_metadata' in vars(self)
+            or type(self).get_metadata is not _DB_NATIVE_HOOKS['get_metadata']
+        ):
+            return [self.get_metadata(key) for key in requested]
+        connection = self.connection
+        native = _native_store(connection, ('set_members_by_prefix',))
+        if (
+            native is not None
+            and isinstance(connection, (RedisConnection, SQLiteConnection))
+            and all(
+                name not in vars(self)
+                and getattr(type(self), name) is _DB_NATIVE_HOOKS[name]
+                for name in ('split_key', 'make_safe')
+            )
+        ):
+            prefixes, queries, responses = _native_metadata_query(connection, requested)
+            return _native.metadata_select(
+                requested, queries, prefixes, responses, Metadata._from_native
+            )
+        packed_by_prefix: dict[str, list[bytes]] = {}
+        result = []
+        for key in requested:
+            prefix = self.make_safe(*self.split_key(key))
+            if prefix not in packed_by_prefix:
+                packed_by_prefix[prefix] = self.connection.set_members_by_prefix(
+                    INDEX, prefix
+                )
+            metadata = [Metadata.unpack(p) for p in packed_by_prefix[prefix]]
+            if not metadata:
+                raise KeyError(f"Db key '{key}' not found")
+            metadata.sort(key=attrgetter('ordinal'))
+            result.append(metadata)
+        return result
+
+    def _metadata_records(self, key: str) -> list[tuple[Metadata, Buffer]]:
+        connection = self.connection
+        native = _native_store(connection, ('set_members_by_prefix',))
+        if (
+            native is not None
+            and isinstance(connection, (RedisConnection, SQLiteConnection))
+            and all(
+                name not in vars(self)
+                and getattr(type(self), name) is _DB_NATIVE_HOOKS[name]
+                for name in ('split_key', 'make_safe')
+            )
+        ):
+            prefixes, queries, responses = _native_metadata_query(connection, [key])
+            return _native.metadata_select(
+                [key], queries, prefixes, responses, Metadata._from_native, True, True
+            )[0]
+        prefix = self.make_safe(*self.split_key(key))
+        return [
+            (Metadata.unpack(packed), packed)
+            for packed in connection.set_members_by_prefix(INDEX, prefix)
         ]
-        if not mds:
-            raise KeyError(f"Db key '{key}' not found")
-        mds.sort(key=attrgetter('ordinal'))
-        return mds
 
     def columns(self, key: str) -> list[str]:
         return list(dict.fromkeys([md.col_header for md in self.get_metadata(key)]))
 
     def keys(self, prefix: str | None = None) -> list[str]:
-        if prefix:
-            all_keys = self.connection.set_members_by_prefix(INDEX, prefix)
-        else:
-            all_keys = self.connection.set_members(INDEX)
-        keys: list[str] = []
-        for packed in all_keys:
-            k = packed[:KEY_LENGTH].decode().strip('\x00')
-            if len(keys) == 0 or k != keys[-1]:
-                keys.append(k)
-        return keys
+        return _native.metadata_index(_index_members(self.connection, prefix), False)
 
     def all_series(self) -> dict[str, list[tuple[str, str]]]:
-        mds = [Metadata.unpack(p) for p in self.connection.set_members(INDEX)]
-        mds.sort(key=attrgetter('ordinal'))
-        keys: dict[str, list[tuple[str, str]]] = {}
-        for md in mds:
-            if md.key not in keys:
-                keys[md.key] = []
-            keys[md.key].append((md.col_header, md.row_header))
-        return keys
+        return _native.metadata_index(_index_members(self.connection), True)
 
     def diags(self, key: str) -> pd.DataFrame:
         cols = []
@@ -827,6 +800,7 @@ class Db:
     def __setitem__(
         self, key: str | tuple[str, bool], pandas: pd.Series | pd.DataFrame
     ) -> None:
+        overwrite = False
         if isinstance(key, tuple):
             if (
                 len(key) != 2
@@ -835,48 +809,51 @@ class Db:
             ):
                 raise TypeError('Assignment key tuple must contain a string and bool')
             key, overwrite = key
-            if overwrite:
-                del self[key]
-        saved: dict[tuple[str, str], Any] = {}
-        series: list[tuple[str, str, pd.Series]] = []
         frame, column, row = self.split_key(key)
-        assert (
-            column is None or isinstance(pandas, pd.Series) or pandas.shape[1] == 1
-        ), 'Can only assign one column to a specific column key'
-        safe_key = self.make_safe(frame, column, row)
-        for packed in self.connection.set_members_by_prefix(INDEX, safe_key):
-            md = Metadata.unpack(packed)
-            saved[(md.col_header, md.row_header)] = (md, packed)
-        if isinstance(pandas, pd.Series):
-            series.append((column or pandas.name or '', row or '', pandas))  # type: ignore[arg-type]
-        else:
-            columns = _check_dups(pandas.columns.values)
-            if isinstance(pandas.index, pd.MultiIndex):
-                assert len(pandas.index.levels) == 2, 'Too many axes.'
-                # rows = _check_dups(pandas.loc[pandas.index[0][0]].index.values, 'Rows')
-                rows = _check_dups(
-                    np.array(list(pandas.index.get_level_values(1).unique())), 'Rows'
+        series = _assignment_series(pandas, column, row)
+        records = self._metadata_records(key)
+        connection = self.connection
+        native = _native_store(connection, ('batch', 'get', 'set_members_by_prefix'))
+        if native is not None:
+            normalized = []
+            for col, row, s in series:
+                assert not isinstance(s.dtype, pd.api.extensions.ExtensionDtype)
+                if not isinstance(s.index, pd.DatetimeIndex):
+                    raise TypeError('Expected a DatetimeIndex for stored series')
+                type_ = DataType.from_dtype(s.dtype.newbyteorder('<').str)
+                normalized.append(
+                    (col, row, Range.from_index(s.index), type_, s.to_numpy())
                 )
-                index = pandas.index.remove_unused_levels().levels[0]
-                flat = pandas.values.reshape(len(index), len(columns) * len(rows))
-                for i, (row, col) in enumerate(
-                    zip(np.repeat(rows, len(columns)), np.tile(columns, len(rows)))
-                ):
-                    series.append(
-                        (str(col), str(row), pd.Series(flat[:, i], index=index))
-                    )
-            else:
-                series.extend([(column or str(h), '', s) for h, s in pandas.items()])
-        batch = self.connection.batch()
+            _native_call(
+                connection,
+                _native.write_columns,
+                native,
+                frame,
+                normalized,
+                records,
+                overwrite,
+                Metadata,
+            )
+            return
+        saved = (
+            {(md.col_header, md.row_header): (md, packed) for md, packed in records}
+            if not overwrite
+            else {}
+        )
+        batch = connection.batch()
+        if overwrite:
+            for md, packed in records:
+                batch.delete(md.data_key)
+                batch.remove_set_members(INDEX, bytes(packed))
         toadd, todel = [], []
         for col, row, s in series:
             assert not isinstance(s.dtype, pd.api.extensions.ExtensionDtype)
-            type_ = DataType.from_dtype(s.dtype.str)
+            type_ = DataType.from_dtype(s.dtype.newbyteorder('<').str)
             md_tuple = saved.get((col, row))
             if not md_tuple:
                 s = _trim_values(s)
             range_ = Range.from_index(s.index)  # type: ignore[arg-type]
-            data = s.to_numpy()
+            data = s.to_numpy().astype(type_.dtype, copy=False).tobytes()
             if not md_tuple:
                 data_offset = 0
                 series_md = Metadata(
@@ -889,7 +866,7 @@ class Db:
                     col,
                     row,
                 )
-                saved[(col, row)] = series_md
+                saved[(col, row)] = (series_md, b'')
                 toadd.append(series_md)
             else:
                 series_md, packed = md_tuple
@@ -902,25 +879,22 @@ class Db:
                 ), f'Data not contiguous with saved for {key}'
                 if series_md.start > range_.start:
                     if range_.stop < series_md.stop:
-                        existing_start = range_.stop - series_md.start
-                        data = np.hstack(
-                            [
-                                data,
-                                self.connection.get(series_md.data_key)[
-                                    existing_start:
-                                ],
-                            ]
-                        )
+                        existing_start = (range_.stop - series_md.start) * type_.length
+                        tail = connection.get(series_md.data_key)[existing_start:]
+                        expected = (series_md.stop - range_.stop) * type_.length
+                        if len(tail) != expected:
+                            raise ValueError(
+                                'Truncated or corrupt saved column during prepend'
+                            )
+                        data += tail
                     data_offset = 0
                     series_md.start = range_.start
                 else:  # series_md.range_.stop <= range_.start
                     data_offset = range_.start - series_md.start
                 series_md.stop = max(range_.stop, series_md.stop)
                 toadd.append(series_md)
-                todel.append(packed)
-            batch.set_range(
-                series_md.data_key, data_offset * type_.length, data.tobytes()
-            )
+                todel.append(bytes(packed))
+            batch.set_range(series_md.data_key, data_offset * type_.length, data)
         if todel:
             batch.remove_set_members(INDEX, *todel)
         if toadd:
@@ -928,11 +902,16 @@ class Db:
         batch.execute()
 
     def __delitem__(self, key: str) -> None:
-        key = self.make_safe(*self.split_key(key))
-        p = self.connection.batch()
-        for packed in self.connection.set_members_by_prefix(INDEX, key):
-            p.delete(Metadata.unpack(packed).data_key)
-            p.remove_set_members(INDEX, packed)
+        records = self._metadata_records(key)
+        connection = self.connection
+        native = _native_store(connection, ('batch', 'delete', 'set_members_by_prefix'))
+        if native is not None:
+            _native_call(connection, _native.delete_columns, native, records)
+            return
+        p = connection.batch()
+        for metadata, packed in records:
+            p.delete(metadata.data_key)
+            p.remove_set_members(INDEX, bytes(packed))
         p.execute()
 
     def __getitem__(self, args: str | tuple[str, slice]) -> pd.DataFrame:
@@ -942,14 +921,7 @@ class Db:
         else:
             key = args[0]
             start, stop = args[1].start, args[1].stop
-        safe_key = self.make_safe(*self.split_key(key))
-        mds = [
-            Metadata.unpack(d)
-            for d in self.connection.set_members_by_prefix(INDEX, safe_key)
-        ]
-        if not mds:
-            raise KeyError(f'Key "{key}" not found')
-        mds.sort(key=attrgetter('ordinal'))
+        mds = self.get_metadata(key)
         per = mds[0].periodicity
         if start is None:
             start = min([md.start for md in mds])
@@ -959,13 +931,29 @@ class Db:
             stop = max([md.stop for md in mds])
         elif not isinstance(stop, int):
             stop = per[stop].start
-        ary = np.full((stop - start, len(mds)), mds[0].type_.pad_value, order='F')
-        p = self.connection.batch()
-        offsets = [self._req(md, start, stop, p) for md in mds]
-        for i, md, offset, bytes_ in zip(range(len(mds)), mds, offsets, p.execute()):
-            if len(bytes_) > 0:
-                data = np.frombuffer(bytes_, md.type_.dtype)
-                ary[offset : offset + len(data), i] = data
+        connection = self.connection
+        native = _native_source_store(self)
+        if native is not None:
+            owner, flags = _native_call(
+                connection, _native.read_columns, native, mds, start, stop
+            )
+            handle_errors(flags, 'cast')
+            ary = np.ndarray(
+                (stop - start, len(mds)),
+                dtype=np.dtype(mds[0].type_.dtype).newbyteorder('='),
+                buffer=owner,
+                order='F',
+            )
+        else:
+            ary = np.full((stop - start, len(mds)), mds[0].type_.pad_value, order='F')
+            p = connection.batch()
+            offsets = [self._req(md, start, stop, p) for md in mds]
+            for i, md, offset, bytes_ in zip(
+                range(len(mds)), mds, offsets, p.execute()
+            ):
+                if len(bytes_) > 0:
+                    data = np.frombuffer(bytes_, md.type_.dtype)
+                    ary[offset : offset + len(data), i] = data
         cols = np.array([md.col_header for md in mds])
         index = Range(start, stop, per).to_index()
         if mds[0].row_header:
@@ -982,12 +970,10 @@ class Db:
             # index = pd.MultiIndex.from_product([index, list(rows.keys())])
             ary = ary.reshape(ary.shape[0] * len(rows), len(columns))
             cols = np.array(columns.keys())
-        df = pd.DataFrame(ary, columns=cols, index=index)
+        df = pd.DataFrame(ary, columns=cols, index=index, copy=False)
         return df
 
-    def _req(
-        self, saved: Metadata, start: int, stop: int, p: Batch
-    ) -> int:
+    def _req(self, saved: Metadata, start: int, stop: int, p: Batch) -> int:
         offset: int
         if start < saved.stop and stop > saved.start:
             offset = max(0, saved.start - start)
@@ -1002,3 +988,64 @@ class Db:
             offset = -1
             p.get_range(saved.data_key, -1, 0)
         return offset
+
+
+_DB_NATIVE_HOOKS = {
+    name: getattr(Db, name)
+    for name in ('get_metadata', 'get_metadata_many', 'split_key', 'make_safe', '_req')
+}
+
+
+def _native_source_store(db: Db) -> _native.RedisStore | _native.SQLiteStore | None:
+    if '_req' in vars(db) or type(db)._req is not _DB_NATIVE_HOOKS['_req']:
+        return None
+    return _native_store(db.connection, ('batch',))
+
+
+def _native_metadata_query(
+    connection: RedisConnection | SQLiteConnection, keys: list[str]
+) -> tuple[list[bytes], list[tuple[bytes | None, bytes | None]], list[Any]]:
+    prefixes, queries = _native.metadata_queries(keys)
+    responses: list[Any] = []
+    for offset in range(0, len(prefixes), 512):
+        commands = [_prefix_command(INDEX, p) for p in prefixes[offset : offset + 512]]
+        responses.extend(connection._execute(commands, views=True))
+    return prefixes, queries, responses
+
+
+def _index_members(
+    connection: Connection, prefix: str | None = None
+) -> Sequence[Buffer]:
+    method = 'set_members_by_prefix' if prefix else 'set_members'
+    if _native_store(connection, (method,)) is not None and isinstance(
+        connection, (RedisConnection, SQLiteConnection)
+    ):
+        command = (
+            _prefix_command(INDEX, prefix)
+            if prefix
+            else ('ZRANGEBYLEX', INDEX, '-', '+')
+        )
+        members: list[Buffer] = connection._execute([command], views=True)[0]
+        return members
+    return (
+        connection.set_members_by_prefix(INDEX, prefix)
+        if prefix
+        else connection.set_members(INDEX)
+    )
+
+
+def _prefetch_metadata(db: Db, keys: list[str]) -> list[list[Metadata]] | None:
+    if any(
+        name in vars(db) or getattr(type(db), name) is not _DB_NATIVE_HOOKS[name]
+        for name in ('get_metadata', 'get_metadata_many', 'split_key', 'make_safe')
+    ):
+        return None
+    connection = db.connection
+    if _native_store(connection, ('set_members_by_prefix',)) is None or not isinstance(
+        connection, (RedisConnection, SQLiteConnection)
+    ):
+        return None
+    prefixes, queries, responses = _native_metadata_query(connection, keys)
+    return _native.metadata_select(
+        keys, queries, prefixes, responses, Metadata._from_native, False, True
+    )

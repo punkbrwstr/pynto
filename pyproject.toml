@@ -9,7 +9,7 @@ description = "Data analysis using a concatenative paradigm"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "vendor/hiredis/COPYING", "vendor/sqlite/LICENSE.txt"]
 authors = [
     {name = "Peter Graf", email = "peter@pynto.tech"}
 ]
@@ -28,8 +28,6 @@ dependencies = [
     "pandas",
     "python-dateutil",
     "redis",
-    "hiredis",
-    "boto3",
 ]
 
 [project.optional-dependencies]
