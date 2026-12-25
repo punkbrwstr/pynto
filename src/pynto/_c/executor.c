@@ -465,6 +465,304 @@ static int native_task(PtGraph *graph, PtTask *task, double timestamp_scale)
     }
 }
 
+static int default_result(PtGraph *graph, PtGraphNode *node, int result, int errors,
+                           PyObject *source, PyObject *destination)
+{
+    if (result < 0) {
+        PyErr_SetString(result == -5 ? PyExc_IndexError : PyExc_ValueError, result == -2
+            ? "Invalid native operation window or column count"
+            : result == -3 ? "Native operation exceeds supported calendar bounds"
+            : result == -4 ? "Native operation input shape mismatch"
+            : result == -5 ? "Resampling ranges have no common period endpoints"
+            : "Unsupported native operation or insufficient workspace");
+        return -1;
+    }
+    if (result > 0) {
+        PyObject *repair = pt_graph_binding(graph, "rank_compatibility");
+        PyObject *value = repair && source ? PyObject_CallFunction(repair, "OOsd",
+            source, destination, pt_op_name(node->kernel.op), node->kernel.argument) : NULL;
+        if (!value) return -1;
+        Py_DECREF(value);
+    }
+    if (errors) {
+        int flags = (errors & FE_DIVBYZERO ? 1 : 0) | (errors & FE_OVERFLOW ? 2 : 0)
+            | (errors & FE_UNDERFLOW ? 4 : 0) | (errors & FE_INVALID ? 8 : 0);
+        PyObject *handler = pt_graph_binding(graph, "handle_errors");
+        PyObject *value = handler ? PyObject_CallFunction(handler, "is", flags,
+            node->kind == PN_KERNEL || node->kind == PN_ROLLING
+                ? pt_op_name(node->kernel.op) : "resample") : NULL;
+        if (!value) return -1;
+        Py_DECREF(value);
+    }
+    return 0;
+}
+
+static PyObject *column_values(PtGraph *graph, PyObject *column, const char *name)
+{
+    PyObject *value = PyObject_GetAttrString(column, name);
+    PyObject *convert = pt_graph_binding(graph, "column_values");
+    PyObject *result = value && convert ? PyObject_CallOneArg(convert, value) : NULL;
+    Py_XDECREF(value);
+    return result;
+}
+
+static double timestamp_scale(PtGraph *graph, PtTask *task, PtGraphNode *node)
+{
+    if (node->kind != PN_TIMESTAMP) return 1;
+    PyObject *scales = pt_graph_binding(graph, "timestamp_scales");
+    char code[] = {(char)task->range.periodicity, 0};
+    PyObject *value = scales ? PyDict_GetItemString(scales, code) : NULL;
+    if (!value) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "Missing timestamp resolution");
+        return -1;
+    }
+    return PyFloat_AsDouble(value);
+}
+
+/* Default superclass operations consume the parent's already-computed buffers. */
+PyObject *pt_operate_column(PyObject *module, PyObject *args)
+{
+    (void)module;
+    PyObject *column, *bindings;
+    const char *kind;
+    if (!PyArg_ParseTuple(args, "OsO:operate_column", &column, &kind, &bindings)) return NULL;
+    if (!PyDict_Check(bindings)) {
+        PyErr_SetString(PyExc_TypeError, "Column bindings must be a dict"); return NULL;
+    }
+    int pandas = !strcmp(kind, "pandas"), period = !strcmp(kind, "period");
+    int join = !strcmp(kind, "join"), start = !strcmp(kind, "start");
+    int first = !strcmp(kind, "fillfirst"), forward = !strcmp(kind, "ffill");
+    int rolling = !strcmp(kind, "rolling");
+    if (!pandas && !period && !join && !start && !first && !forward && !rolling
+        && strcmp(kind, "fill") && strcmp(kind, "kernel") && strcmp(kind, "reduction")
+        && strcmp(kind, "coalesce") && strcmp(kind, "divlast") && strcmp(kind, "sublast")) {
+        PyErr_SetString(PyExc_ValueError, "Unknown built-in Column operation"); return NULL;
+    }
+    PyObject *range = PyObject_GetAttrString(column, "range_"), *source = NULL;
+    PyObject *destination = NULL, *columns = NULL, *result = NULL;
+    Py_buffer input_buffer = {0}, output_buffer = {0}, *buffers = NULL;
+    PtArray matrix = {0};
+    PtGraphNode node = {.column = column};
+    PtTask task = {0}, *inputs = NULL;
+    PtGraph graph = {.bindings = bindings, .nodes = &node};
+    Py_ssize_t count = 0, input_rows = 0;
+    if (!range || range == Py_None || pt_graph_range(range, &task.range) < 0) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_AssertionError, "Column range is not set");
+        goto done;
+    }
+    if (period || join) {
+        PyObject *value = PyObject_GetAttrString(column, "inputs");
+        columns = value ? PySequence_Tuple(value) : NULL;
+        Py_XDECREF(value);
+        if (!columns) goto done;
+        count = PyTuple_GET_SIZE(columns);
+        if (period && count != 1) {
+            PyErr_SetString(PyExc_ValueError, "Periodicity columns require one input"); goto done;
+        }
+    } else if (!pandas) {
+        source = column_values(&graph, column, "input_values");
+        if (!source || pt_array_acquire(source, &input_buffer, &matrix, 0) < 0) goto done;
+        count = (Py_ssize_t)matrix.columns;
+        input_rows = (Py_ssize_t)matrix.rows;
+    }
+    const char *output = pandas || start || first || rolling || !strcmp(kind, "kernel")
+        || !strcmp(kind, "divlast") || !strcmp(kind, "sublast") ? "group_values" : "values";
+    destination = PyObject_GetAttrString(column, output);
+    if (!destination || pt_array_acquire(destination, &output_buffer, &task.output, 1) < 0)
+        goto done;
+    if (task.output.rows != task.range.stop - task.range.start) {
+        PyErr_SetString(PyExc_ValueError, "Column output does not match its range"); goto done;
+    }
+    node.column_count = (Py_ssize_t)task.output.columns;
+    if (pt_graph_initialize_node(&graph, 0, kind) < 0) goto done;
+    if (node.kind == PN_CALLBACK || node.kind == PN_SAVED || node.kind == PN_GENERATOR) {
+        PyErr_SetString(PyExc_NotImplementedError, "Operation requires a Python callable adapter");
+        goto done;
+    }
+    inputs = PyMem_Calloc((size_t)(count ? count : 1), sizeof(*inputs));
+    buffers = PyMem_Calloc((size_t)(count ? count : 1), sizeof(*buffers));
+    task.dependencies = PyMem_Calloc((size_t)(count ? count : 1), sizeof(*task.dependencies));
+    if (!inputs || !buffers || !task.dependencies) { PyErr_NoMemory(); goto done; }
+    graph.tasks = inputs;
+    task.dependency_count = count;
+    int64_t total_rows = 0;
+    for (Py_ssize_t i = 0; i < count; ++i) {
+        PtDependency *dependency = &task.dependencies[i];
+        dependency->task = i;
+        dependency->active = 1;
+        dependency->resampler = 1;
+        if (columns) {
+            PyObject *input = PyTuple_GET_ITEM(columns, i);
+            PyObject *input_range = PyObject_GetAttrString(input, "range_");
+            if (!input_range) goto done;
+            dependency->active = input_range != Py_None;
+            if (period && !dependency->active) {
+                Py_DECREF(input_range);
+                PyErr_SetString(PyExc_AssertionError, "Column input range is not set"); goto done;
+            }
+            int error = dependency->active ? pt_graph_range(input_range, &dependency->range) : 0;
+            Py_DECREF(input_range);
+            if (error < 0) goto done;
+            if (!dependency->active) continue;
+            PyObject *value = column_values(&graph, input, "values");
+            error = value ? pt_array_acquire(value, &buffers[i], &inputs[i].output, 0) : -1;
+            Py_XDECREF(value);
+            if (error < 0) goto done;
+            if (inputs[i].output.columns != 1
+                || inputs[i].output.rows != dependency->range.stop - dependency->range.start) {
+                PyErr_SetString(PyExc_ValueError, "Column input does not match its range"); goto done;
+            }
+            dependency->resampler = pt_graph_resampler(input);
+            if (dependency->resampler < 0) goto done;
+            if (inputs[i].output.rows > INT64_MAX - total_rows) {
+                PyErr_SetString(PyExc_OverflowError, "Joined column length overflow"); goto done;
+            }
+            total_rows += inputs[i].output.rows;
+            if (inputs[i].output.rows > input_rows) input_rows = (Py_ssize_t)inputs[i].output.rows;
+        } else {
+            inputs[i].output = matrix;
+            inputs[i].output.data += i * matrix.column_stride;
+            inputs[i].output.columns = 1;
+            dependency->range = task.range;
+        }
+    }
+    if (pandas) {
+        input_rows = node.pandas.rows > task.output.rows
+            ? (Py_ssize_t)node.pandas.rows : (Py_ssize_t)task.output.rows;
+    } else if (period || join) {
+        if (task.output.columns != 1 || (join && total_rows != task.output.rows)) {
+            PyErr_SetString(PyExc_ValueError, "Column input and output shapes differ"); goto done;
+        }
+    } else {
+        ptrdiff_t expected_columns = node.kind == PN_KERNEL || node.kind == PN_ROLLING
+            ? node.kernel.mode == PT_REDUCTION || node.kernel.op == PT_COV || node.kernel.op == PT_COR
+                ? 1 : node.kernel.op == PT_DIV_LAST || node.kernel.op == PT_SUB_LAST
+                ? matrix.columns - 1 : matrix.columns : matrix.columns;
+        if (task.output.columns != expected_columns
+            || ((node.kind == PN_KERNEL || node.kind == PN_ROLLING)
+                && (node.kernel.mode < PT_ELEMENT || node.kernel.mode > PT_ROLLING))) {
+            PyErr_SetString(PyExc_ValueError, "Column input and output shapes differ"); goto done;
+        }
+        if (start || first || forward || rolling) {
+            task.offset_rows = pt_graph_integer(column, start ? "offset" : "lookback");
+            if (PyErr_Occurred()) goto done;
+            if (first && task.offset_rows < 0) {
+                if (task.offset_rows == INT64_MIN) {
+                    PyErr_SetString(PyExc_OverflowError, "Column lookback overflow"); goto done;
+                }
+                task.offset_rows = -task.offset_rows;
+            }
+            int64_t expected;
+            if (start) {
+                if (task.offset_rows < task.output.rows - INT64_MAX) {
+                    PyErr_SetString(PyExc_OverflowError, "Column start offset overflow"); goto done;
+                }
+                expected = task.offset_rows >= task.output.rows
+                    ? 0 : task.output.rows - task.offset_rows;
+            } else {
+                if (task.offset_rows < 0 || task.offset_rows > INT64_MAX - task.output.rows) {
+                    PyErr_SetString(PyExc_ValueError, "Invalid column lookback"); goto done;
+                }
+                expected = task.output.rows + task.offset_rows;
+            }
+            if (expected < 0 || expected != input_rows) {
+                PyErr_SetString(PyExc_ValueError, "Column history does not match its inputs"); goto done;
+            }
+        } else if (input_rows != task.output.rows) {
+            PyErr_SetString(PyExc_ValueError, "Column input and output lengths differ"); goto done;
+        }
+    }
+    ptrdiff_t width = count > node.column_count ? count : node.column_count;
+    size_t workspace = pt_workspace_size(input_rows, width);
+    Py_ssize_t indices_bytes, inputs_bytes;
+    if (pt_size_product(input_rows, sizeof(ptrdiff_t), &indices_bytes) < 0
+        || pt_size_product(count + 1, sizeof(PtColumn), &inputs_bytes) < 0) goto done;
+    if (inputs_bytes > PY_SSIZE_T_MAX - 256
+        || indices_bytes > PY_SSIZE_T_MAX - inputs_bytes - 256) {
+        PyErr_SetString(PyExc_OverflowError, "Column workspace overflow"); goto done;
+    }
+    size_t extra = (size_t)indices_bytes + (size_t)inputs_bytes + 256;
+    if (workspace == SIZE_MAX
+        || workspace > (size_t)PY_SSIZE_T_MAX - extra) {
+        PyErr_SetString(PyExc_OverflowError, "Column workspace overflow"); goto done;
+    }
+    graph.workspace_bytes = (Py_ssize_t)(workspace + extra);
+    graph.workspace = PyMem_RawMalloc((size_t)graph.workspace_bytes);
+    if (!graph.workspace) { PyErr_NoMemory(); goto done; }
+    double scale = timestamp_scale(&graph, &task, &node);
+    if (PyErr_Occurred()) goto done;
+    int code, errors;
+    Py_BEGIN_ALLOW_THREADS
+    feclearexcept(FE_ALL_EXCEPT);
+    code = native_task(&graph, &task, scale);
+    errors = fetestexcept(FE_DIVBYZERO | FE_INVALID | FE_OVERFLOW | FE_UNDERFLOW);
+    Py_END_ALLOW_THREADS
+    if (default_result(&graph, &node, code, errors, source, destination) == 0)
+        result = Py_NewRef(Py_None);
+done:
+    if (buffers)
+        for (Py_ssize_t i = 0; i < count; ++i)
+            if (buffers[i].obj) PyBuffer_Release(&buffers[i]);
+    if (input_buffer.obj) PyBuffer_Release(&input_buffer);
+    if (output_buffer.obj) PyBuffer_Release(&output_buffer);
+    if (node.pandas_buffer.obj) PyBuffer_Release(&node.pandas_buffer);
+    Py_XDECREF(node.pandas_owner); Py_XDECREF(node.metadata); Py_XDECREF(node.data_key);
+    Py_XDECREF(range); Py_XDECREF(source); Py_XDECREF(destination); Py_XDECREF(columns);
+    PyMem_Free(inputs); PyMem_Free(buffers); PyMem_Free(task.dependencies);
+    PyMem_RawFree(graph.workspace);
+    return result;
+}
+
+PyObject *pt_generate(PyObject *module, PyObject *args)
+{
+    (void)module;
+    const char *kind;
+    PyObject *range, *destination, *bindings;
+    double value = 0;
+    if (!PyArg_ParseTuple(args, "sOOO|d:generate", &kind, &range, &destination, &bindings, &value))
+        return NULL;
+    if (!PyDict_Check(bindings)) {
+        PyErr_SetString(PyExc_TypeError, "Generator bindings must be a dict"); return NULL;
+    }
+    PtGraphNode node = {.value = value};
+    node.kind = !strcmp(kind, "constant") ? PN_CONSTANT
+        : !strcmp(kind, "ordinal") ? PN_ORDINAL
+        : !strcmp(kind, "timestamp") ? PN_TIMESTAMP
+        : !strcmp(kind, "daycount") ? PN_DAYCOUNT
+        : !strcmp(kind, "yearfrac") ? PN_YEARFRAC : PN_CALLBACK;
+    if (node.kind == PN_CALLBACK) {
+        PyErr_SetString(PyExc_ValueError, "Unknown deterministic generator"); return NULL;
+    }
+    PtTask task = {0};
+    Py_buffer buffer = {0};
+    PtGraph graph = {.bindings = bindings, .nodes = &node, .workspace_bytes = 256};
+    PyObject *result = NULL;
+    if (pt_graph_range(range, &task.range) < 0
+        || pt_array_acquire(destination, &buffer, &task.output, 1) < 0) goto done;
+    if (task.output.rows != task.range.stop - task.range.start) {
+        PyErr_SetString(PyExc_ValueError, "Generator output does not match its range"); goto done;
+    }
+    if (!task.output.rows || !task.output.columns) {
+        result = Py_NewRef(Py_None); goto done;
+    }
+    graph.workspace = PyMem_RawMalloc(256);
+    if (!graph.workspace) { PyErr_NoMemory(); goto done; }
+    double scale = timestamp_scale(&graph, &task, &node);
+    if (PyErr_Occurred()) goto done;
+    int code, errors;
+    Py_BEGIN_ALLOW_THREADS
+    feclearexcept(FE_ALL_EXCEPT);
+    code = native_task(&graph, &task, scale);
+    errors = fetestexcept(FE_DIVBYZERO | FE_INVALID | FE_OVERFLOW | FE_UNDERFLOW);
+    Py_END_ALLOW_THREADS
+    if (default_result(&graph, &node, code, errors, NULL, destination) == 0)
+        result = Py_NewRef(Py_None);
+done:
+    if (buffer.obj) PyBuffer_Release(&buffer);
+    PyMem_RawFree(graph.workspace);
+    return result;
+}
+
 static int expose_task(PtGraph *graph, PtTask *task)
 {
     if (task->array) return 0;

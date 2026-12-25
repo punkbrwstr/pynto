@@ -45,6 +45,16 @@ Words and Columns still work through Python graph-building and execution bridges
 overridden methods and replaced callables are not silently treated as built-ins.
 There is no silent Python-evaluator fallback when the extension is missing.
 
+There is one implementation of built-in Word and Column operations, in C.
+Their Python methods are compatibility shims, including when custom subclasses
+call `super().operate()`. These calls use existing callback buffers rather than
+rebuilding or re-evaluating upstream graphs. Custom `operate`, `compute`, range,
+bounds, quotation, header, and generator hooks remain supported. Arbitrary Python
+operation callables retain the necessary callback adapters; the complete Python
+evaluator and duplicate built-in numerical implementations are not retained.
+Use fixed historical commits for comparison benchmarks, not a second maintained
+execution engine.
+
 The computation core uses C11, CPython's buffer protocol, and the platform math
 library. It does not import NumPy, link against its C API, or require its headers
 to build. NumPy and pandas remain Python compatibility dependencies for public
@@ -129,6 +139,32 @@ Redis host/port/password/path settings and `PYNTO_SQLITE_PATH` still work; expli
 selection avoids ambiguity when both are configured. Selecting a database does
 not switch the Word execution engine, migrate data, or copy data between backends.
 The existing Redis/SQLite copy and sync helpers remain available.
+
+`copy_data(source, destination)` transfers packed metadata and raw column blobs,
+without creating pandas frames or converting numerical values. Built-in backends
+transfer batches of up to 100 columns through C, retaining source reply buffers
+until the destination transaction finishes. Copies preserve data-key UUIDs,
+current or legacy metadata layouts, timestamps, individual column ranges/types,
+and exact float/int/bool bytes. Matching destination columns are replaced and
+their obsolete data keys removed; destination-only columns remain unless
+`clear=True`. Clearing the same connection or a recognized database alias is
+rejected.
+
+`sync_data` uses the same raw path for new frames/columns and appends only missing
+tail bytes to existing columns. Existing destination UUIDs and earlier data are
+retained; append updates patch the stop and update timestamp in the original
+metadata layout. Custom connections keep a raw-byte Python compatibility path,
+not a pandas fallback. The convenience copy/sync helpers close the connections
+they create.
+
+`auxiliary_prefix="i2:"` additionally merges matching hashes and zero-score
+lexical sorted sets. Keys, hash fields/values, and set members stay binary;
+`auxiliary_prefix=""` selects all such auxiliary keys. The reserved `p2m` index
+is handled with column metadata, never as an auxiliary set. This is a Pynto-data
+transfer, not a general Redis dump: unrelated string keys, TTLs, and pub/sub are
+not copied. Transfers are not whole-database snapshots; pause writers for a
+consistent backup. Column lengths are checked before each destination batch,
+but previously completed batches are not rolled back if a later batch fails.
 
 `Db.get_metadata_many(keys)` returns one ordinary list of independently mutable
 Metadata objects per input, preserving input order and duplicates. Missing keys

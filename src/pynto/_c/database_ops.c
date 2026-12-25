@@ -207,69 +207,260 @@ done:
     return result;
 }
 
-static PyObject *transfer_column(PyObject *module, PyObject *args)
+typedef struct {
+    PtStoredColumn saved;
+    PyObject *parts, *removed, *packed, *removed_packed;
+    Py_ssize_t expected, read_index;
+    int whole;
+    int64_t offset;
+} TransferColumn;
+
+static int transfer_command(PyObject *commands, PyObject *command)
 {
-    (void)module;
-    PyObject *source_arg, *destination_arg, *metadata, *key, *remove, *packed;
-    long long first, last, offset;
-    if (!PyArg_ParseTuple(args, "OOOLLOLOO:transfer_column", &source_arg,
-                            &destination_arg, &metadata, &first, &last, &key,
-                            &offset, &remove, &packed)) return NULL;
-    PtStore *source = pt_store_check(source_arg), *destination = pt_store_check(destination_arg);
-    if (!source || !destination) return NULL;
-    if (!PyBytes_Check(key) || offset < 0) {
-        PyErr_SetString(PyExc_ValueError, "A transfer requires a binary key and nonnegative byte offset");
-        return NULL;
-    }
-    PtStoredColumn column = {0};
-    PyObject *reply = NULL, *commands = NULL, *result = NULL;
-    Py_buffer payload = {0}, added = {0}, removed = {0};
-    if (pt_stored_column(metadata, &column) < 0) goto done;
-    if (first < column.start || last > column.stop || last < first) {
-        PyErr_SetString(PyExc_ValueError, "Transfer range lies outside stored data"); goto done;
-    }
-    if (PyObject_GetBuffer(packed, &added, PyBUF_SIMPLE) < 0
-        || (remove != Py_None && PyObject_GetBuffer(remove, &removed, PyBUF_SIMPLE) < 0))
-        goto done;
-    if ((added.len != 270 && added.len != 558)
-        || (removed.obj && removed.len != 270 && removed.len != 558)) {
-        PyErr_SetString(PyExc_ValueError, "Invalid packed metadata in transfer"); goto done;
-    }
-    PtStoreRead read;
-    Py_ssize_t pad, expected;
-    int active = pt_stored_read(&column, first, last, &read, &pad, &expected);
-    if (active < 0) goto done;
-    if (offset > INT64_MAX - expected) {
-        PyErr_SetString(PyExc_OverflowError, "Transferred byte range overflow"); goto done;
-    }
-    reply = active ? pt_store_reads(source, &read, 1)
-        : Py_BuildValue("[y#]", "", (Py_ssize_t)0);
-    if (!reply) goto done;
-    PyObject *data = PyList_GET_ITEM(reply, 0);
-    if (PyObject_GetBuffer(data, &payload, PyBUF_SIMPLE) < 0) goto done;
-    if (payload.len != expected) {
-        PyErr_SetString(PyExc_ValueError, "Truncated or corrupt saved column during transfer");
-        goto done;
-    }
-    commands = Py_BuildValue("[(sOLO)]", "SETRANGE", key, offset, data);
-    if (!commands) goto done;
-    if (remove != Py_None) {
-        PyObject *command = Py_BuildValue("(ssO)", "ZREM", "p2m", remove);
-        int failed = !command || PyList_Append(commands, command) < 0;
-        Py_XDECREF(command);
-        if (failed) goto done;
-    }
-    PyObject *command = Py_BuildValue("(ssiO)", "ZADD", "p2m", 0, packed);
     int failed = !command || PyList_Append(commands, command) < 0;
     Py_XDECREF(command);
-    if (failed) goto done;
+    return failed ? -1 : 0;
+}
+
+static PyObject *transfer_metadata(PyObject *packed)
+{
+    PyObject *view = PyMemoryView_FromObject(packed);
+    if (!view) return NULL;
+    Py_buffer buffer;
+    if (PyObject_GetBuffer(view, &buffer, PyBUF_SIMPLE) < 0) {
+        Py_DECREF(view); return NULL;
+    }
+    int valid = buffer.len == 270 || buffer.len == 558;
+    PyBuffer_Release(&buffer);
+    if (!valid) {
+        Py_DECREF(view);
+        PyErr_SetString(PyExc_ValueError, "Invalid packed metadata in transfer");
+        return NULL;
+    }
+    return view;
+}
+
+static PyObject *transfer_columns(PyObject *module, PyObject *args)
+{
+    (void)module;
+    PyObject *source_arg, *destination_arg, *plans_arg;
+    if (!PyArg_ParseTuple(args, "OOO:transfer_columns", &source_arg,
+                            &destination_arg, &plans_arg)) return NULL;
+    PtStore *source = pt_store_check(source_arg), *destination = pt_store_check(destination_arg);
+    if (!source || !destination) return NULL;
+    PyObject *plans = PySequence_Tuple(plans_arg), *reply = NULL, *result = NULL;
+    PyObject *reads = PyList_New(0), *commands = PyList_New(0), *writes = PyList_New(0);
+    PyObject *remove = Py_BuildValue("[ss]", "ZREM", "p2m");
+    PyObject *add = Py_BuildValue("[ss]", "ZADD", "p2m");
+    PyObject *zero = PyLong_FromLong(0), *empty = PyBytes_FromStringAndSize("", 0);
+    TransferColumn *columns = NULL;
+    Py_ssize_t count = plans ? PyTuple_GET_SIZE(plans) : 0, read_count = 0;
+    if (!plans || !reads || !commands || !writes || !remove || !add || !zero || !empty)
+        goto done;
+    columns = PyMem_Calloc((size_t)(count ? count : 1), sizeof(*columns));
+    if (!columns) { PyErr_NoMemory(); goto done; }
+    /* Freeze nested plans before metadata or buffer callbacks can mutate them. */
+    for (Py_ssize_t i = 0; i < count; ++i) {
+        TransferColumn *column = &columns[i];
+        column->parts = PySequence_Tuple(PyTuple_GET_ITEM(plans, i));
+        if (!column->parts) goto done;
+        if (PyTuple_GET_SIZE(column->parts) != 8) {
+            PyErr_SetString(PyExc_ValueError, "A transfer plan requires eight fields"); goto done;
+        }
+        PyObject *removed = PySequence_Tuple(PyTuple_GET_ITEM(column->parts, 5));
+        if (!removed) goto done;
+        column->removed = PyTuple_New(PyTuple_GET_SIZE(removed));
+        if (!column->removed) { Py_DECREF(removed); goto done; }
+        for (Py_ssize_t j = 0; j < PyTuple_GET_SIZE(removed); ++j) {
+            PyObject *record = PySequence_Tuple(PyTuple_GET_ITEM(removed, j));
+            if (!record) { Py_DECREF(removed); goto done; }
+            PyTuple_SET_ITEM(column->removed, j, record);
+            if (PyTuple_GET_SIZE(record) != 2
+                || (PyTuple_GET_ITEM(record, 0) != Py_None
+                    && !PyBytes_Check(PyTuple_GET_ITEM(record, 0)))) {
+                Py_DECREF(removed);
+                PyErr_SetString(PyExc_ValueError, "Invalid removed transfer record"); goto done;
+            }
+        }
+        Py_DECREF(removed);
+    }
+    for (Py_ssize_t i = 0; i < count; ++i) {
+        TransferColumn *column = &columns[i];
+        PyObject *metadata = PyTuple_GET_ITEM(column->parts, 0);
+        PyObject *key = PyTuple_GET_ITEM(column->parts, 3);
+        int64_t first = PyLong_AsLongLong(PyTuple_GET_ITEM(column->parts, 1));
+        int64_t last = PyLong_AsLongLong(PyTuple_GET_ITEM(column->parts, 2));
+        column->offset = PyLong_AsLongLong(PyTuple_GET_ITEM(column->parts, 4));
+        column->whole = PyObject_IsTrue(PyTuple_GET_ITEM(column->parts, 7));
+        if (PyErr_Occurred() || column->whole < 0) goto done;
+        if (!PyBytes_Check(key) || column->offset < 0) {
+            PyErr_SetString(PyExc_ValueError,
+                "A transfer requires a binary key and nonnegative byte offset"); goto done;
+        }
+        if (pt_stored_column(metadata, &column->saved) < 0) goto done;
+        if (first < column->saved.start || last > column->saved.stop || last < first
+            || (column->whole && (first != column->saved.start
+                || last != column->saved.stop || column->offset))) {
+            PyErr_SetString(PyExc_ValueError, "Transfer range lies outside stored data"); goto done;
+        }
+        column->packed = transfer_metadata(PyTuple_GET_ITEM(column->parts, 6));
+        column->removed_packed = PyTuple_New(PyTuple_GET_SIZE(column->removed));
+        if (!column->packed || !column->removed_packed) goto done;
+        for (Py_ssize_t j = 0; j < PyTuple_GET_SIZE(column->removed); ++j) {
+            PyObject *packed = transfer_metadata(PyTuple_GET_ITEM(
+                PyTuple_GET_ITEM(column->removed, j), 1));
+            if (!packed) goto done;
+            PyTuple_SET_ITEM(column->removed_packed, j, packed);
+        }
+        PtStoreRead read;
+        Py_ssize_t pad;
+        int active = pt_stored_read(&column->saved, first, last, &read, &pad,
+                                     &column->expected);
+        if (active < 0) goto done;
+        if (column->offset > INT64_MAX - column->expected) {
+            PyErr_SetString(PyExc_OverflowError, "Transferred byte range overflow"); goto done;
+        }
+        column->read_index = -1;
+        if (column->whole || active) {
+            column->read_index = read_count++;
+            if (transfer_command(reads, column->whole
+                    ? Py_BuildValue("(sO)", "GET", column->saved.key)
+                    : Py_BuildValue("(sOLL)", "GETRANGE", column->saved.key,
+                        (long long)read.first, (long long)read.last)) < 0) goto done;
+        }
+    }
+    reply = pt_store_run(source, reads, 0, 1);
+    if (!reply) goto done;
+    if (!PyList_Check(reply) || PyList_GET_SIZE(reply) != read_count) {
+        PyErr_SetString(PyExc_ValueError, "Transfer read response count mismatch"); goto done;
+    }
+    for (Py_ssize_t i = 0; i < count; ++i) {
+        TransferColumn *column = &columns[i];
+        PyObject *key = PyTuple_GET_ITEM(column->parts, 3);
+        PyObject *data = column->read_index < 0 ? empty
+            : PyList_GET_ITEM(reply, column->read_index);
+        Py_ssize_t received = 0;
+        if (data != Py_None) {
+            Py_buffer payload;
+            if (PyObject_GetBuffer(data, &payload, PyBUF_SIMPLE) < 0) goto done;
+            received = payload.len;
+            PyBuffer_Release(&payload);
+        }
+        if (received != column->expected || (data == Py_None && column->expected)) {
+            PyErr_Format(PyExc_ValueError,
+                "Truncated or corrupt saved column: expected %zd bytes, received %zd",
+                column->expected, received);
+            goto done;
+        }
+        for (Py_ssize_t j = 0; j < PyTuple_GET_SIZE(column->removed); ++j) {
+            PyObject *record = PyTuple_GET_ITEM(column->removed, j);
+            PyObject *old_key = PyTuple_GET_ITEM(record, 0);
+            if (old_key != Py_None
+                && transfer_command(commands, Py_BuildValue("(sO)", "DEL", old_key)) < 0)
+                goto done;
+            if (PyList_Append(remove, PyTuple_GET_ITEM(column->removed_packed, j)) < 0)
+                goto done;
+        }
+        PyObject *command = column->whole
+            ? data == Py_None ? Py_BuildValue("(sO)", "DEL", key)
+                : Py_BuildValue("(sOO)", "SET", key, data)
+            : Py_BuildValue("(sOLO)", "SETRANGE", key, (long long)column->offset, data);
+        if (transfer_command(writes, command) < 0
+            || PyList_Append(add, zero) < 0
+            || PyList_Append(add, column->packed) < 0) goto done;
+    }
+    for (Py_ssize_t i = 0; i < PyList_GET_SIZE(writes); ++i)
+        if (PyList_Append(commands, PyList_GET_ITEM(writes, i)) < 0) goto done;
+    if ((PyList_GET_SIZE(remove) > 2 && PyList_Append(commands, remove) < 0)
+        || (PyList_GET_SIZE(add) > 2 && PyList_Append(commands, add) < 0)) goto done;
     PyObject *written = pt_store_run(destination, commands, 1, 0);
     if (written) { Py_DECREF(written); result = Py_NewRef(Py_None); }
 done:
-    if (payload.obj) PyBuffer_Release(&payload);
-    if (added.obj) PyBuffer_Release(&added);
-    if (removed.obj) PyBuffer_Release(&removed);
-    Py_XDECREF(column.key); Py_XDECREF(reply); Py_XDECREF(commands);
+    if (columns)
+        for (Py_ssize_t i = 0; i < count; ++i) {
+            Py_XDECREF(columns[i].saved.key);
+            Py_XDECREF(columns[i].parts); Py_XDECREF(columns[i].removed);
+            Py_XDECREF(columns[i].packed); Py_XDECREF(columns[i].removed_packed);
+        }
+    PyMem_Free(columns); Py_XDECREF(plans); Py_XDECREF(reply);
+    Py_XDECREF(reads); Py_XDECREF(commands); Py_XDECREF(writes);
+    Py_XDECREF(remove); Py_XDECREF(add); Py_XDECREF(zero); Py_XDECREF(empty);
+    return result;
+}
+
+static PyObject *transfer_column(PyObject *module, PyObject *args)
+{
+    PyObject *source, *destination, *metadata, *key, *remove, *packed;
+    long long first, last, offset;
+    if (!PyArg_ParseTuple(args, "OOOLLOLOO:transfer_column", &source,
+                            &destination, &metadata, &first, &last, &key,
+                            &offset, &remove, &packed)) return NULL;
+    PyObject *removed = remove == Py_None ? PyList_New(0)
+        : Py_BuildValue("[(OO)]", Py_None, remove);
+    PyObject *plans = removed ? Py_BuildValue("[(OLLOLOOO)]", metadata, first, last,
+                                               key, offset, removed, packed, Py_False) : NULL;
+    PyObject *call = plans ? PyTuple_Pack(3, source, destination, plans) : NULL;
+    PyObject *result = call ? transfer_columns(module, call) : NULL;
+    Py_XDECREF(removed); Py_XDECREF(plans); Py_XDECREF(call);
+    return result;
+}
+
+static PyObject *transfer_keys(PyObject *module, PyObject *args)
+{
+    (void)module;
+    PyObject *source_arg, *destination_arg, *keys_arg;
+    int hashes;
+    if (!PyArg_ParseTuple(args, "OOOp:transfer_keys", &source_arg, &destination_arg,
+                            &keys_arg, &hashes)) return NULL;
+    PtStore *source = pt_store_check(source_arg), *destination = pt_store_check(destination_arg);
+    if (!source || !destination) return NULL;
+    PyObject *keys = PySequence_Tuple(keys_arg), *reply = NULL, *result = NULL;
+    PyObject *reads = PyList_New(0), *writes = PyList_New(0), *zero = PyLong_FromLong(0);
+    if (!keys || !reads || !writes || !zero) goto done;
+    Py_ssize_t count = PyTuple_GET_SIZE(keys);
+    for (Py_ssize_t i = 0; i < count; ++i) {
+        PyObject *key = PyTuple_GET_ITEM(keys, i);
+        if (!PyBytes_Check(key) && !PyUnicode_Check(key)) {
+            PyErr_SetString(PyExc_TypeError, "Auxiliary keys must be str or bytes"); goto done;
+        }
+        if (transfer_command(reads, hashes ? Py_BuildValue("(sO)", "HGETALL", key)
+                : Py_BuildValue("(sOii)", "ZRANGE", key, 0, -1)) < 0) goto done;
+    }
+    reply = pt_store_run(source, reads, 0, 1);
+    if (!reply) goto done;
+    if (!PyList_Check(reply) || PyList_GET_SIZE(reply) != count) {
+        PyErr_SetString(PyExc_ValueError, "Auxiliary transfer response count mismatch"); goto done;
+    }
+    for (Py_ssize_t i = 0; i < count; ++i) {
+        PyObject *data = PySequence_Tuple(PyList_GET_ITEM(reply, i));
+        if (!data) goto done;
+        Py_ssize_t fields = PyTuple_GET_SIZE(data);
+        if ((hashes && fields % 2)
+            || fields > (PY_SSIZE_T_MAX - 2) / (hashes ? 1 : 2)) {
+            Py_DECREF(data);
+            PyErr_SetString(PyExc_ValueError, "Invalid auxiliary transfer response"); goto done;
+        }
+        if (!fields) { Py_DECREF(data); continue; }
+        PyObject *command = PyTuple_New(2 + fields * (hashes ? 1 : 2));
+        if (!command) { Py_DECREF(data); goto done; }
+        PyObject *name = PyUnicode_FromString(hashes ? "HSET" : "ZADD");
+        if (!name) { Py_DECREF(data); Py_DECREF(command); goto done; }
+        PyTuple_SET_ITEM(command, 0, name);
+        PyTuple_SET_ITEM(command, 1, Py_NewRef(PyTuple_GET_ITEM(keys, i)));
+        for (Py_ssize_t j = 0; j < fields; ++j)
+            if (hashes) PyTuple_SET_ITEM(command, j + 2, Py_NewRef(PyTuple_GET_ITEM(data, j)));
+            else {
+                PyTuple_SET_ITEM(command, j * 2 + 2, Py_NewRef(zero));
+                PyTuple_SET_ITEM(command, j * 2 + 3, Py_NewRef(PyTuple_GET_ITEM(data, j)));
+            }
+        Py_DECREF(data);
+        if (transfer_command(writes, command) < 0) goto done;
+    }
+    PyObject *written = pt_store_run(destination, writes, 1, 0);
+    if (written) { Py_DECREF(written); result = Py_NewRef(Py_None); }
+done:
+    Py_XDECREF(keys); Py_XDECREF(reply);
+    Py_XDECREF(reads); Py_XDECREF(writes); Py_XDECREF(zero);
     return result;
 }
 
@@ -278,6 +469,8 @@ static PyMethodDef database_methods[] = {
     { "write_columns", pt_write_columns, METH_VARARGS, "Plan and commit compatible series upserts." },
     { "delete_columns", pt_delete_columns, METH_VARARGS, "Delete series data and packed metadata transactionally." },
     { "transfer_column", transfer_column, METH_VARARGS, "Transfer owned binary series data without a Python bytes copy." },
+    { "transfer_columns", transfer_columns, METH_VARARGS, "Copy raw columns or append ranges in a validated batch." },
+    { "transfer_keys", transfer_keys, METH_VARARGS, "Transfer binary hash fields and lexical members in a batch." },
     { NULL, NULL, 0, NULL }
 };
 

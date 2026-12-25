@@ -7,7 +7,8 @@ import re
 import struct
 import uuid
 from collections.abc import Buffer, Iterable, Sequence
-from dataclasses import dataclass, field, replace
+from contextlib import closing
+from dataclasses import dataclass, field
 from enum import Enum
 from operator import attrgetter
 from typing import Any
@@ -105,48 +106,44 @@ def copy_redis_to_sqlite(
     clear: bool = False, auxiliary_prefix: str | None = None
 ) -> None:
     logger.info('Copying pynto data from Redis to SQLite')
-    copy_data(
-        Db(connection=RedisConnection(**_redis_kwargs_from_env())),
-        Db(connection=SQLiteConnection()),
-        clear,
-        auxiliary_prefix,
-    )
+    with (
+        closing(RedisConnection(**_redis_kwargs_from_env())) as source,
+        closing(SQLiteConnection()) as destination,
+    ):
+        copy_data(source, destination, clear, auxiliary_prefix)
 
 
 def sync_redis_to_sqlite(
     clear: bool = False, auxiliary_prefix: str | None = None
 ) -> SyncResult:
     logger.info('Syncing pynto data from Redis to SQLite')
-    return sync_data(
-        Db(connection=RedisConnection(**_redis_kwargs_from_env())),
-        Db(connection=SQLiteConnection()),
-        clear,
-        auxiliary_prefix,
-    )
+    with (
+        closing(RedisConnection(**_redis_kwargs_from_env())) as source,
+        closing(SQLiteConnection()) as destination,
+    ):
+        return sync_data(source, destination, clear, auxiliary_prefix)
 
 
 def copy_sqlite_to_redis(
     clear: bool = False, auxiliary_prefix: str | None = None
 ) -> None:
     logger.info('Copying pynto data from SQLite to Redis')
-    copy_data(
-        Db(connection=SQLiteConnection()),
-        Db(connection=RedisConnection(**_redis_kwargs_from_env())),
-        clear,
-        auxiliary_prefix,
-    )
+    with (
+        closing(SQLiteConnection()) as source,
+        closing(RedisConnection(**_redis_kwargs_from_env())) as destination,
+    ):
+        copy_data(source, destination, clear, auxiliary_prefix)
 
 
 def sync_sqlite_to_redis(
     clear: bool = False, auxiliary_prefix: str | None = None
 ) -> SyncResult:
     logger.info('Syncing pynto data from SQLite to Redis')
-    return sync_data(
-        Db(connection=SQLiteConnection()),
-        Db(connection=RedisConnection(**_redis_kwargs_from_env())),
-        clear,
-        auxiliary_prefix,
-    )
+    with (
+        closing(SQLiteConnection()) as source,
+        closing(RedisConnection(**_redis_kwargs_from_env())) as destination,
+    ):
+        return sync_data(source, destination, clear, auxiliary_prefix)
 
 
 def migrate_redis_metadata() -> int:
@@ -180,6 +177,18 @@ class SyncResult:
     series_skipped_older: int = 0
 
 
+type _TransferPlan = tuple[
+    Metadata,
+    int,
+    int,
+    bytes,
+    int,
+    list[tuple[bytes | None, Buffer]],
+    Buffer,
+    bool,
+]
+
+
 def _copy_data(
     source: Db,
     destination: Db,
@@ -187,6 +196,8 @@ def _copy_data(
     auxiliary_prefix: str | None = None,
 ) -> None:
     if clear:
+        if _same_database(source.connection, destination.connection):
+            raise ValueError('Cannot clear the source connection during a copy')
         logger.info('Clearing destination pynto data')
         destination.delete_all()
         logger.info('Destination cleared')
@@ -196,18 +207,39 @@ def _copy_data(
         )
     keys = source.keys()
     total = len(keys)
+    copied_keys: set[bytes] = set()
+    obsolete_keys: set[bytes] = set()
     logger.info('Found %s source frames to copy', total)
     for count, key in enumerate(keys, start=1):
-        frame = source[key]
-        destination[key] = frame
+        records = _get_metadata_with_packed(source, key)
+        saved: dict[tuple[str, str], list[tuple[Metadata, Buffer]]] = {}
+        for md, packed in destination._metadata_records(key):
+            saved.setdefault((md.col_header, md.row_header), []).append((md, packed))
+        plans = [
+            _copy_plan(md, packed, saved.get((md.col_header, md.row_header), []))
+            for md, packed in records
+        ]
+        for plan in plans:
+            copied_keys.add(plan[3])
+            for index, (data_key, old) in enumerate(plan[5]):
+                if data_key is not None:
+                    obsolete_keys.add(data_key)
+                    plan[5][index] = None, old
+        _transfer_columns(source, destination, plans)
         logger.info(
-            'Copied %s/%s: %s (%s rows, %s columns)',
+            'Copied %s/%s: %s (%s stored columns)',
             count,
             total,
             key,
-            frame.shape[0],
-            frame.shape[1],
+            len(records),
         )
+    # A later frame or batch must not delete an earlier frame's copied UUID.
+    removed_keys = sorted(obsolete_keys - copied_keys)
+    for offset in range(0, len(removed_keys), COPY_BATCH_SIZE):
+        batch = destination.connection.batch()
+        for data_key in removed_keys[offset : offset + COPY_BATCH_SIZE]:
+            batch.delete(data_key)
+        batch.execute()
     logger.info('Copy complete: %s source frames copied', total)
 
 
@@ -218,6 +250,8 @@ def _sync_data(
     auxiliary_prefix: str | None = None,
 ) -> SyncResult:
     if clear:
+        if _same_database(source.connection, destination.connection):
+            raise ValueError('Cannot clear the source connection during a sync')
         logger.info('Clearing destination pynto data')
         destination.delete_all()
         logger.info('Destination cleared')
@@ -251,22 +285,24 @@ def _sync_frame(
     total: int,
     result: SyncResult,
 ) -> None:
-    source_mds = source.get_metadata(key)
-    result.series_seen += len(source_mds)
+    source_records = _get_metadata_with_packed(source, key)
+    result.series_seen += len(source_records)
     try:
         destination_mds = _get_metadata_with_packed(destination, key)
     except KeyError:
-        frame = source[key]
-        destination[key] = frame
+        _transfer_columns(
+            source,
+            destination,
+            [_copy_plan(md, packed, []) for md, packed in source_records],
+        )
         result.frames_copied += 1
-        result.series_copied += len(source_mds)
+        result.series_copied += len(source_records)
         logger.info(
-            'Synced %s/%s: copied new frame %s (%s rows, %s columns)',
+            'Synced %s/%s: copied new frame %s (%s stored columns)',
             count,
             total,
             key,
-            frame.shape[0],
-            frame.shape[1],
+            len(source_records),
         )
         return
 
@@ -277,13 +313,15 @@ def _sync_frame(
     appended = 0
     current = 0
     skipped_older = 0
-    for source_md in source_mds:
+    plans = []
+    updates = []
+    for source_md, source_packed in source_records:
         series_key = _metadata_key(source_md)
         destination_md = destination_by_header.get(
             (source_md.col_header, source_md.row_header)
         )
         if destination_md is None:
-            _copy_series_data(source, destination, source_md)
+            plans.append(_copy_plan(source_md, source_packed, []))
             copied += 1
             result.series_copied += 1
             logger.info(
@@ -315,13 +353,8 @@ def _sync_frame(
                 f'destination stops at {destination_metadata.stop}'
             )
         append_rows = source_md.stop - destination_metadata.stop
-        _append_series_data(
-            source,
-            destination,
-            source_md,
-            destination_metadata,
-            destination_packed,
-        )
+        plans.append(_append_plan(source_md, destination_metadata, destination_packed))
+        updates.append((destination_metadata, source_md.stop))
         appended += 1
         result.series_appended += 1
         logger.info(
@@ -330,6 +363,9 @@ def _sync_frame(
             series_key,
         )
 
+    _transfer_columns(source, destination, plans)
+    for metadata, stop in updates:
+        metadata.stop = stop
     logger.info(
         'Synced %s/%s: %s (%s copied, %s appended, %s current, %s older skipped)',
         count,
@@ -350,73 +386,107 @@ def _get_metadata_with_packed(db: Db, key: str) -> list[tuple[Metadata, Buffer]]
     return result
 
 
-def _copy_series_data(source: Db, destination: Db, md: Metadata) -> None:
-    source_store = _native_store(source.connection, ('get',))
-    destination_store = _native_store(destination.connection, ('batch',))
-    if source_store is not None and destination_store is not None:
-        _native_call(
-            destination.connection,
-            _native.transfer_column,
-            source_store,
-            destination_store,
-            md,
-            md.start,
-            md.stop,
-            md.data_key,
-            0,
-            None,
-            md.pack(keep_timestamp=True),
-        )
-        return
-    data = source.connection.get(md.data_key)
-    batch = destination.connection.batch()
-    batch.set_range(md.data_key, 0, data)
-    batch.add_set_members(INDEX, [md.pack(keep_timestamp=True)])
-    batch.execute()
+def _copy_plan(
+    metadata: Metadata, packed: Buffer, saved: list[tuple[Metadata, Buffer]]
+) -> _TransferPlan:
+    key = metadata.data_key
+    return (
+        metadata,
+        metadata.start,
+        metadata.stop,
+        key,
+        0,
+        [(md.data_key if md.data_key != key else None, old) for md, old in saved],
+        packed,
+        True,
+    )
 
 
-def _append_series_data(
-    source: Db,
-    destination: Db,
+def _append_plan(
     source_md: Metadata,
     destination_md: Metadata,
     destination_packed: Buffer,
-) -> None:
-    source_store = _native_store(source.connection, ('batch',))
-    destination_store = _native_store(destination.connection, ('batch',))
-    if source_store is not None and destination_store is not None:
-        _native_call(
-            destination.connection,
-            _native.transfer_column,
-            source_store,
-            destination_store,
-            source_md,
-            destination_md.stop,
-            source_md.stop,
-            destination_md.data_key,
-            (destination_md.stop - destination_md.start) * destination_md.type_.length,
-            destination_packed,
-            replace(destination_md, stop=source_md.stop).pack(),
-        )
-        destination_md.stop = source_md.stop
-        return
-    batch = source.connection.batch()
-    batch.get_range(
-        source_md.data_key,
-        (destination_md.stop - source_md.start) * source_md.type_.length,
-        (source_md.stop - source_md.start) * source_md.type_.length - 1,
+) -> _TransferPlan:
+    packed = bytearray(destination_packed)
+    if len(packed) not in (METADATA_SIZE, OLD_METADATA_SIZE):
+        raise ValueError('Invalid packed metadata during sync')
+    base = 224 if len(packed) == METADATA_SIZE else 512
+    struct.pack_into('<l', packed, base + 8, source_md.stop)
+    struct.pack_into(
+        '<d', packed, base + 22, datetime.datetime.now(datetime.UTC).timestamp()
     )
-    data = batch.execute()[0]
-    destination_batch = destination.connection.batch()
-    destination_batch.set_range(
+    return (
+        source_md,
+        destination_md.stop,
+        source_md.stop,
         destination_md.data_key,
         (destination_md.stop - destination_md.start) * destination_md.type_.length,
-        data,
+        [(None, destination_packed)],
+        bytes(packed),
+        False,
     )
-    destination_md.stop = source_md.stop
-    destination_batch.remove_set_members(INDEX, bytes(destination_packed))
-    destination_batch.add_set_members(INDEX, [destination_md.pack()])
-    destination_batch.execute()
+
+
+def _transfer_columns(source: Db, destination: Db, plans: list[_TransferPlan]) -> None:
+    source_store = _native_store(source.connection, ('get', 'batch'))
+    destination_store = _native_store(destination.connection, ('batch',))
+    for offset in range(0, len(plans), COPY_BATCH_SIZE):
+        group = plans[offset : offset + COPY_BATCH_SIZE]
+        if source_store is not None and destination_store is not None:
+            _native_call(
+                destination.connection,
+                _native.transfer_columns,
+                source_store,
+                destination_store,
+                group,
+            )
+        else:
+            _transfer_columns_compatibility(source, destination, group)
+
+
+def _transfer_columns_compatibility(
+    source: Db, destination: Db, plans: list[_TransferPlan]
+) -> None:
+    payloads = []
+    for md, first, last, _, _, _, _, whole in plans:
+        if whole:
+            data = source.connection.get(md.data_key)
+        else:
+            batch = source.connection.batch()
+            batch.get_range(
+                md.data_key,
+                (first - md.start) * md.type_.length,
+                (last - md.start) * md.type_.length - 1,
+            )
+            data = batch.execute()[0]
+        expected = (last - first) * md.type_.length
+        actual = 0 if data is None else memoryview(data).nbytes
+        if actual != expected or (data is None and expected):
+            raise ValueError(
+                f'Truncated or corrupt saved column: expected {expected} bytes, '
+                f'received {actual}'
+            )
+        payloads.append(data)
+    batch = destination.connection.batch()
+    for _, _, _, _, _, removed, _, _ in plans:
+        for key, packed in removed:
+            if key is not None:
+                batch.delete(key)
+            batch.remove_set_members(INDEX, bytes(packed))
+    for plan, data in zip(plans, payloads, strict=True):
+        _, _, _, key, offset, _, packed, whole = plan
+        if whole:
+            if data is None:
+                batch.delete(key)
+            elif (setter := getattr(batch, 'set', None)) is not None:
+                setter(key, data)
+            else:
+                batch.delete(key)
+                batch.set_range(key, 0, data)
+        else:
+            batch.set_range(key, offset, data)
+        batch.add_set_members(INDEX, [bytes(packed)])
+    batch.execute()
 
 
 def _metadata_key(md: Metadata) -> str:
@@ -446,47 +516,115 @@ def _check_sync_compatible(
 def _copy_auxiliary_data(
     source: Connection, destination: Connection, prefix: str
 ) -> None:
-    hash_keys = source.hash_keys(prefix)
-    logger.info(
-        'Found %s source hash keys with prefix %r to copy', len(hash_keys), prefix
+    source_store = _native_store(
+        source, ('hash_keys', 'lex_set_keys', 'hgetall', 'set_members')
     )
-    for count, key in enumerate(hash_keys, start=1):
-        mapping = {
-            field.decode(): value for field, value in source.hgetall(key).items()
-        }
-        if mapping:
-            destination.hmset(key, mapping)
+    destination_store = _native_store(destination, ('hmset', 'zadd'))
+    for kind in ('hash', 'zset'):
+        keys = _auxiliary_keys(source, prefix, kind)
+        if kind == 'zset':
+            keys = [key for key in keys if key not in (INDEX, INDEX.encode())]
         logger.info(
-            'Copied auxiliary hash %s/%s: %s (%s fields)',
-            count,
-            len(hash_keys),
-            key,
-            len(mapping),
+            'Found %s source %s keys with prefix %r to copy', len(keys), kind, prefix
         )
+        for offset in range(0, len(keys), COPY_BATCH_SIZE):
+            group = keys[offset : offset + COPY_BATCH_SIZE]
+            if source_store is not None and destination_store is not None:
+                _native_call(
+                    destination,
+                    _native.transfer_keys,
+                    source_store,
+                    destination_store,
+                    group,
+                    kind == 'hash',
+                )
+            else:
+                for key in group:
+                    if kind == 'hash':
+                        mapping = source.hgetall(key)
+                        if mapping:
+                            destination.hmset(key, mapping)
+                    else:
+                        members = source.set_members(key)
+                        if members:
+                            destination.zadd(key, dict.fromkeys(members, 0.0))
+            logger.info(
+                'Copied auxiliary %s keys %s/%s',
+                kind,
+                offset + len(group),
+                len(keys),
+            )
 
-    set_keys = source.lex_set_keys(prefix)
-    logger.info(
-        'Found %s source lexical set keys with prefix %r to copy',
-        len(set_keys),
-        prefix,
-    )
-    for count, key in enumerate(set_keys, start=1):
-        members = source.set_members(key)
-        if members:
-            destination.zadd(key, {member.decode(): 0.0 for member in members})
-        logger.info(
-            'Copied auxiliary lexical set %s/%s: %s (%s members)',
-            count,
-            len(set_keys),
-            key,
-            len(members),
+
+def _auxiliary_keys(
+    connection: Connection, prefix: str, kind: str
+) -> list[str | bytes]:
+    method = 'hash_keys' if kind == 'hash' else 'lex_set_keys'
+    store = _native_store(connection, (method,))
+    keys: list[str | bytes] = []
+    if store is None:
+        keys.extend(
+            connection.hash_keys(prefix)
+            if kind == 'hash'
+            else connection.lex_set_keys(prefix)
         )
+        return keys
+    if isinstance(store, _native.SQLiteStore):
+        command = 'PYNTO.HASHKEYS' if kind == 'hash' else 'PYNTO.LEXKEYS'
+        keys.extend(_native_call(connection, store.execute, [(command, prefix)])[0])
+        return keys
+    pattern = (
+        ''.join('\\' + char if char in '*?[]\\' else char for char in prefix) + '*'
+    )
+    cursor = 0
+    while True:
+        next_cursor, found = _native_call(
+            connection,
+            store.execute,
+            [('SCAN', cursor, 'MATCH', pattern, 'TYPE', kind, 'COUNT', 1000)],
+        )[0]
+        keys.extend(found)
+        cursor = int(next_cursor)
+        if not cursor:
+            return list(dict.fromkeys(keys))
 
 
 def _as_db(database: Db | Connection) -> Db:
     if isinstance(database, Db):
         return database
     return Db(connection=database)
+
+
+def _same_database(source: Connection, destination: Connection) -> bool:
+    if source is destination:
+        return True
+    source_store, destination_store = _native_store(source), _native_store(destination)
+    if source_store is not None and source_store is destination_store:
+        return True
+    if isinstance(source, SQLiteConnection) and isinstance(
+        destination, SQLiteConnection
+    ):
+        return (
+            str(source.path) != ':memory:'
+            and str(destination.path) != ':memory:'
+            and source.path.resolve() == destination.path.resolve()
+        )
+    if isinstance(source, RedisConnection) and isinstance(destination, RedisConnection):
+        endpoints = []
+        for connection in (source, destination):
+            settings = connection._pool.connection_kwargs
+            endpoint: tuple[object, ...]
+            if settings.get('path'):
+                endpoint = ('socket', os.path.realpath(os.fsdecode(settings['path'])))
+            else:
+                endpoint = (
+                    'tcp',
+                    os.fsdecode(settings.get('host') or 'localhost').casefold(),
+                    int(settings.get('port') or 6379),
+                )
+            endpoints.append((*endpoint, int(settings.get('db') or 0)))
+        return endpoints[0] == endpoints[1]
+    return False
 
 
 def _has_redis_env() -> bool:

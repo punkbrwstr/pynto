@@ -889,6 +889,471 @@ class TestNativeMetadata(unittest.TestCase):
         )
 
 
+class TestRawDatabaseTransfers(unittest.TestCase):
+    def setUp(self) -> None:
+        self.source = database.Db(connection=SQLiteConnection(':memory:'))
+        self.destination = database.Db(connection=SQLiteConnection(':memory:'))
+        self.addCleanup(self.source.connection.close)
+        self.addCleanup(self.destination.connection.close)
+
+    @staticmethod
+    def save(
+        client: database.Db, metadata: Metadata, data: bytes, legacy: bool = False
+    ) -> bytes:
+        packed = TestNativeMetadata.reference(metadata, legacy)
+        client.connection._execute(
+            [('SET', metadata.data_key, data), ('ZADD', database.INDEX, 0, packed)],
+            transaction=True,
+        )
+        return packed
+
+    def test_copy_and_new_frame_sync_preserve_raw_mixed_and_legacy_records(
+        self,
+    ) -> None:
+        records = []
+        for ordinal, (type_, data) in enumerate(
+            (
+                (DataType.F, struct.pack('<QQ', 0x7FF8000000001234, 1 << 63)),
+                (DataType.N, struct.pack('<qq', 2**53 + 1, -(2**53) - 1)),
+                (DataType.B, b'\x00\x01'),
+            )
+        ):
+            metadata = TestNativeMetadata.metadata('mixed', type_.name, ordinal)
+            metadata.id_ = uuid.uuid4()
+            metadata.type_ = type_
+            metadata.start, metadata.stop = ordinal, ordinal + 2
+            metadata.row_header = 'row$literal'
+            records.append((metadata, data, self.save(self.source, metadata, data)))
+        legacy = TestNativeMetadata.metadata('legacy-' + 'x' * 100, 'y' * 100)
+        legacy.id_ = uuid.uuid4()
+        legacy.start, legacy.stop = 0, 1
+        records.append(
+            (legacy, b'\0' * 8, self.save(self.source, legacy, b'\0' * 8, True))
+        )
+        for operation in (database.copy_data, database.sync_data):
+            with (
+                self.subTest(operation=operation.__name__),
+                patch.object(database.Db, '__getitem__', side_effect=AssertionError),
+                patch.object(database.Db, '__setitem__', side_effect=AssertionError),
+                patch.object(Metadata, 'pack', side_effect=AssertionError),
+            ):
+                self.destination.connection.clear()
+                self.source.connection.stats(reset=True)
+                result = operation(self.source, self.destination)
+            self.assertCountEqual(
+                self.destination.connection.set_members(database.INDEX),
+                [packed for _, _, packed in records],
+            )
+            for metadata, data, _ in records:
+                self.assertEqual(
+                    self.destination.connection.get(metadata.data_key), data
+                )
+            self.assertEqual(self.source.connection.stats()['result_copy_bytes'], 0)
+            if result is not None:
+                self.assertEqual(result.frames_copied, 2)
+                self.assertEqual(result.series_copied, 4)
+
+    def test_copy_replaces_matching_columns_without_tails_or_orphan_keys(
+        self,
+    ) -> None:
+        metadata = TestNativeMetadata.metadata('frame')
+        metadata.start, metadata.stop = 0, 1
+        packed = self.save(self.source, metadata, b'source!!')
+        old = TestNativeMetadata.metadata('frame')
+        old.id_ = uuid.uuid4()
+        old.start, old.stop = 0, 3
+        self.save(self.destination, old, b'old-data' * 3)
+        kept = TestNativeMetadata.metadata('frame', 'destination-only', 1)
+        kept.id_ = uuid.uuid4()
+        kept.start, kept.stop = 0, 1
+        kept_packed = self.save(self.destination, kept, b'keptdata')
+        for _ in range(2):
+            database.copy_data(self.source, self.destination)
+            self.assertEqual(
+                self.destination.connection.get(metadata.data_key), b'source!!'
+            )
+            self.assertEqual(self.destination.connection.get(old.data_key), b'')
+            self.assertEqual(
+                self.destination.connection.get(kept.data_key), b'keptdata'
+            )
+            self.assertCountEqual(
+                self.destination.connection.set_members(database.INDEX),
+                [packed, kept_packed],
+            )
+        self.destination.connection._execute(
+            [('SET', metadata.data_key, b'longer-existing-value')]
+        )
+        database.copy_data(self.source, self.destination)
+        self.assertEqual(
+            self.destination.connection.get(metadata.data_key), b'source!!'
+        )
+
+    def test_copy_cleanup_cannot_delete_columns_written_in_another_frame_or_batch(
+        self,
+    ) -> None:
+        count = database.COPY_BATCH_SIZE + 2
+        ids = [uuid.uuid4() for _ in range(count)]
+        records = []
+        for ordinal in range(count):
+            frame = 'a-wide' if ordinal < count - 1 else 'z-narrow'
+            header = f'column{ordinal:03}'
+            metadata = TestNativeMetadata.metadata(frame, header, ordinal)
+            metadata.id_ = ids[ordinal]
+            metadata.start, metadata.stop = 0, 1
+            data = struct.pack('<q', ordinal)
+            packed = self.save(self.source, metadata, data)
+            records.append((metadata, data, packed))
+            old = TestNativeMetadata.metadata(frame, header, ordinal)
+            old.id_ = ids[(ordinal + 1) % count]
+            old.start, old.stop = 0, 1
+            self.save(self.destination, old, b'old-data')
+        with (
+            patch.object(database.Db, '__getitem__', side_effect=AssertionError),
+            patch.object(database.Db, '__setitem__', side_effect=AssertionError),
+        ):
+            database.copy_data(self.source, self.destination)
+        self.assertCountEqual(
+            self.destination.connection.set_members(database.INDEX),
+            [packed for _, _, packed in records],
+        )
+        for metadata, data, _ in records:
+            self.assertEqual(self.destination.connection.get(metadata.data_key), data)
+
+    def test_auxiliary_keys_fields_and_members_remain_binary_and_prefix_scoped(
+        self,
+    ) -> None:
+        key = b'aux[*]:\xff\0hash'
+        set_key = b'aux[*]:\xff\0set'
+        self.source.connection._execute(
+            [
+                ('HSET', key, b'\xff\0field', b'\0\xffvalue', b'', b''),
+                ('ZADD', set_key, 0, b'\xff\0member', 0, b''),
+                ('HSET', b'unselected', b'field', b'value'),
+            ]
+        )
+        self.destination.connection._execute([('HSET', key, b'kept', b'kept-value')])
+        database.copy_data(self.source, self.destination, auxiliary_prefix='aux[*]:')
+        self.assertEqual(
+            self.destination.connection.hgetall(key),
+            {b'\xff\0field': b'\0\xffvalue', b'': b'', b'kept': b'kept-value'},
+        )
+        self.assertEqual(
+            self.destination.connection.set_members(set_key), [b'', b'\xff\0member']
+        )
+        self.assertEqual(self.destination.connection.hgetall(b'unselected'), {})
+
+    def test_corrupt_columns_are_rejected_before_destination_batch_changes(
+        self,
+    ) -> None:
+        good = TestNativeMetadata.metadata('frame', 'good')
+        good.start, good.stop = 0, 1
+        bad = TestNativeMetadata.metadata('frame', 'bad', 1)
+        bad.id_ = uuid.uuid4()
+        bad.start, bad.stop = 0, 1
+        self.save(self.source, good, b'gooddata')
+        old = TestNativeMetadata.metadata('frame', 'good')
+        old.id_ = uuid.uuid4()
+        old.start, old.stop = 0, 1
+        old_packed = self.save(self.destination, old, b'original')
+        for data in (b'short', b'too-long-data'):
+            with self.subTest(length=len(data)):
+                self.save(self.source, bad, data)
+                with self.assertRaisesRegex(ValueError, 'Truncated|corrupt'):
+                    database.copy_data(self.source, self.destination)
+                self.assertEqual(
+                    self.destination.connection.get(old.data_key), b'original'
+                )
+                self.assertEqual(self.destination.connection.get(good.data_key), b'')
+                self.assertEqual(
+                    self.destination.connection.set_members(database.INDEX),
+                    [old_packed],
+                )
+
+    def test_sync_append_preserves_legacy_layout_and_destination_identity(
+        self,
+    ) -> None:
+        source = TestNativeMetadata.metadata('legacy-' + 'x' * 100, 'y' * 100)
+        source.start, source.stop = 0, 7
+        source.type_ = DataType.N
+        destination = TestNativeMetadata.metadata(source.key, source.col_header)
+        destination.id_ = uuid.uuid4()
+        destination.start, destination.stop = 2, 5
+        destination.type_ = DataType.N
+        source_data = struct.pack('<7q', *(2**53 + i for i in range(7)))
+        initial = struct.pack('<3q', 11, 12, 13)
+        self.save(self.source, source, source_data, True)
+        before = self.save(self.destination, destination, initial, True)
+        with (
+            patch.object(database.Db, '__getitem__', side_effect=AssertionError),
+            patch.object(database.Db, '__setitem__', side_effect=AssertionError),
+            patch.object(Metadata, 'pack', side_effect=AssertionError),
+        ):
+            result = database.sync_data(self.source, self.destination)
+        self.assertEqual(result.series_appended, 1)
+        self.assertEqual(result.series_skipped_older, 1)
+        self.assertEqual(
+            self.destination.connection.get(destination.data_key),
+            initial + source_data[5 * 8 :],
+        )
+        self.assertEqual(self.destination.connection.get(source.data_key), b'')
+        after = self.destination.connection.set_members(database.INDEX)[0]
+        self.assertEqual(len(after), database.OLD_METADATA_SIZE)
+        self.assertEqual(after[:520], before[:520])
+        self.assertEqual(after[524:534], before[524:534])
+        self.assertEqual(after[542:], before[542:])
+        self.assertEqual(struct.unpack_from('<l', after, 520)[0], 7)
+        self.assertGreater(
+            struct.unpack_from('<d', after, 534)[0],
+            struct.unpack_from('<d', before, 534)[0],
+        )
+        result = database.sync_data(self.source, self.destination)
+        self.assertEqual(result.series_current, 1)
+        self.assertEqual(result.series_appended, 0)
+
+    def test_zero_length_columns_preserve_empty_and_absent_data_keys(self) -> None:
+        empty = TestNativeMetadata.metadata('frame', 'empty')
+        empty.start = empty.stop = 0
+        empty_packed = self.save(self.source, empty, b'')
+        absent = TestNativeMetadata.metadata('frame', 'absent', 1)
+        absent.id_ = uuid.uuid4()
+        absent.start = absent.stop = 0
+        absent_packed = TestNativeMetadata.reference(absent)
+        self.source.connection._execute([('ZADD', database.INDEX, 0, absent_packed)])
+        self.destination.connection._execute(
+            [
+                ('SET', absent.data_key, b'old-data'),
+                ('SET', empty.data_key, b'old-data'),
+            ]
+        )
+        with (
+            patch.object(database.Db, '__getitem__', side_effect=AssertionError),
+            patch.object(database.Db, '__setitem__', side_effect=AssertionError),
+        ):
+            database.copy_data(self.source, self.destination)
+        self.assertEqual(
+            self.destination.connection._execute(
+                [('GET', empty.data_key), ('GET', absent.data_key)]
+            ),
+            [b'', None],
+        )
+        self.assertCountEqual(
+            self.destination.connection.set_members(database.INDEX),
+            [empty_packed, absent_packed],
+        )
+
+    def test_overridden_connection_methods_keep_the_raw_compatibility_path(
+        self,
+    ) -> None:
+        metadata = TestNativeMetadata.metadata('frame')
+        metadata.start, metadata.stop = 0, 1
+        packed = self.save(self.source, metadata, b'\xff\0data!!')
+        self.source.connection.hmset('aux:hash', {b'\xfffield': b'\0value'})
+        with (
+            patch.object(
+                self.source.connection, 'get', wraps=self.source.connection.get
+            ) as read,
+            patch.object(
+                self.destination.connection,
+                'batch',
+                wraps=self.destination.connection.batch,
+            ) as batch,
+            patch.object(
+                self.destination.connection,
+                'hmset',
+                wraps=self.destination.connection.hmset,
+            ) as hash_write,
+            patch.object(_native, 'transfer_columns', side_effect=AssertionError),
+            patch.object(_native, 'transfer_keys', side_effect=AssertionError),
+            patch.object(database.Db, '__getitem__', side_effect=AssertionError),
+            patch.object(database.Db, '__setitem__', side_effect=AssertionError),
+        ):
+            database.copy_data(self.source, self.destination, auxiliary_prefix='aux:')
+        read.assert_called_once_with(metadata.data_key)
+        self.assertEqual(batch.call_count, 1)
+        hash_write.assert_called_once_with(b'aux:hash', {b'\xfffield': b'\0value'})
+        self.assertEqual(
+            self.destination.connection.get(metadata.data_key), b'\xff\0data!!'
+        )
+        self.assertEqual(
+            self.destination.connection.set_members(database.INDEX), [packed]
+        )
+
+    def test_metadata_buffer_exports_cannot_change_pending_transfer_cleanup(
+        self,
+    ) -> None:
+        metadata = TestNativeMetadata.metadata('frame')
+        metadata.start, metadata.stop = 0, 1
+        packed = self.save(self.source, metadata, b'new-data')
+        old = TestNativeMetadata.metadata('frame')
+        old.id_ = uuid.uuid4()
+        old.start, old.stop = 0, 1
+        old_packed = self.save(self.destination, old, b'old-data')
+        removed = [(old.data_key, old_packed)]
+        plans, plan = [], []
+        exports = 0
+
+        class Reentrant:
+            def __buffer__(self, flags: int) -> memoryview:
+                nonlocal exports
+                exports += 1
+                plans.clear()
+                plan.clear()
+                removed.clear()
+                return memoryview(packed if exports == 1 else b'not-metadata')
+
+        plan.extend([metadata, 0, 1, metadata.data_key, 0, removed, Reentrant(), True])
+        plans.append(plan)
+        _native.transfer_columns(
+            self.source.connection._store, self.destination.connection._store, plans
+        )
+        self.assertEqual(
+            self.destination.connection.set_members(database.INDEX), [packed]
+        )
+        self.assertEqual(self.destination.connection.get(old.data_key), b'')
+        self.assertEqual(
+            self.destination.connection.get(metadata.data_key), b'new-data'
+        )
+        self.assertEqual(exports, 1)
+
+    def test_clearing_an_alias_of_the_source_is_rejected_before_deleting(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, 'shared.sqlite3')
+            with (
+                closing(SQLiteConnection(path)) as first,
+                closing(SQLiteConnection(path)) as second,
+            ):
+                source, destination = (
+                    database.Db(connection=first),
+                    database.Db(connection=second),
+                )
+                metadata = TestNativeMetadata.metadata('frame')
+                metadata.start, metadata.stop = 0, 1
+                packed = self.save(source, metadata, b'original')
+                for operation in (database.copy_data, database.sync_data):
+                    with self.subTest(operation=operation.__name__):
+                        with self.assertRaisesRegex(ValueError, 'source connection'):
+                            operation(source, destination, clear=True)
+                        self.assertEqual(first.get(metadata.data_key), b'original')
+                        self.assertEqual(first.set_members(database.INDEX), [packed])
+
+    @unittest.skipUnless(
+        os.environ.get('PYNTO_TEST_REDIS') == '1',
+        'disposable Redis keys enabled explicitly',
+    )
+    def test_public_redis_sqlite_helpers_round_trip_only_disposable_raw_keys(
+        self,
+    ) -> None:
+        namespace = f'pynto-transfer[{uuid.uuid4().hex}]:'
+        key = namespace + 'frame'
+        hash_key = namespace.encode() + b'\xff\0hash'
+        set_key = namespace.encode() + b'\xff\0set'
+        options = database._redis_kwargs_from_env() | {
+            'socket_connect_timeout': 5,
+            'socket_timeout': 15,
+        }
+        with closing(RedisConnection(**options)) as connection:
+            redis = database.Db(connection=connection)
+            metadata = TestNativeMetadata.metadata(key)
+            metadata.id_ = uuid.uuid4()
+            metadata.type_ = DataType.N
+            metadata.start, metadata.stop = 0, 2
+            data = struct.pack('<2q', 2**53 + 1, -(2**53) - 1)
+            try:
+                packed = self.save(redis, metadata, data)
+                connection._execute(
+                    [
+                        ('HSET', hash_key, b'\xfffield', b'\0value'),
+                        ('ZADD', set_key, 0, b'\xffmember'),
+                    ]
+                )
+                original_keys = database.Db.keys
+
+                def scoped_keys(client, prefix=None):
+                    return [
+                        frame
+                        for frame in original_keys(client, prefix)
+                        if frame.startswith(namespace)
+                    ]
+
+                with (
+                    tempfile.TemporaryDirectory() as directory,
+                    patch.dict(
+                        os.environ,
+                        {'PYNTO_SQLITE_PATH': str(Path(directory, 'copy.sqlite3'))},
+                    ),
+                    patch.object(database.Db, 'keys', scoped_keys),
+                    patch.object(
+                        database, '_redis_kwargs_from_env', return_value=options
+                    ),
+                    patch.object(
+                        database.Db, '__getitem__', side_effect=AssertionError
+                    ),
+                    patch.object(
+                        database.Db, '__setitem__', side_effect=AssertionError
+                    ),
+                ):
+                    database.copy_redis_to_sqlite(auxiliary_prefix=namespace)
+                    with closing(SQLiteConnection()) as sqlite:
+                        self.assertEqual(sqlite.get(metadata.data_key), data)
+                        self.assertEqual(sqlite.set_members(database.INDEX), [packed])
+                        self.assertEqual(
+                            sqlite.hgetall(hash_key), {b'\xfffield': b'\0value'}
+                        )
+                        self.assertEqual(sqlite.set_members(set_key), [b'\xffmember'])
+                        replacement = struct.pack('<2q', 99, 100)
+                        sqlite._execute(
+                            [
+                                ('SET', metadata.data_key, replacement),
+                                ('HSET', hash_key, b'\xfffield', b'\0changed'),
+                            ]
+                        )
+                    database.copy_sqlite_to_redis(auxiliary_prefix=namespace)
+                    self.assertEqual(connection.get(metadata.data_key), replacement)
+                    self.assertEqual(
+                        connection.hgetall(hash_key), {b'\xfffield': b'\0changed'}
+                    )
+                    self.assertEqual(database.sync_redis_to_sqlite().series_current, 1)
+                    with closing(SQLiteConnection()) as sqlite:
+                        metadata.stop = 3
+                        sqlite._execute(
+                            [
+                                (
+                                    'SETRANGE',
+                                    metadata.data_key,
+                                    16,
+                                    struct.pack('<q', 101),
+                                ),
+                                ('ZREM', database.INDEX, packed),
+                                (
+                                    'ZADD',
+                                    database.INDEX,
+                                    0,
+                                    TestNativeMetadata.reference(metadata),
+                                ),
+                            ],
+                            transaction=True,
+                        )
+                    self.assertEqual(database.sync_sqlite_to_redis().series_appended, 1)
+                    self.assertEqual(
+                        connection.get(metadata.data_key),
+                        struct.pack('<3q', 99, 100, 101),
+                    )
+            finally:
+                batch = connection.batch()
+                for saved, record in redis._metadata_records(key):
+                    batch.delete(saved.data_key)
+                    batch.remove_set_members(database.INDEX, bytes(record))
+                batch.delete(metadata.data_key)
+                batch.delete(hash_key)
+                batch.delete(set_key)
+                batch.execute()
+                self.assertEqual(redis._metadata_records(key), [])
+                self.assertEqual(connection.hgetall(hash_key), {})
+                self.assertEqual(connection.set_members(set_key), [])
+
+
 class TestNativeDatabaseReads(unittest.TestCase):
     def setUp(self) -> None:
         self.connection = SQLiteConnection(':memory:')

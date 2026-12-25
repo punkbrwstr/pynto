@@ -11,6 +11,9 @@ from .periods import Periodicity, Range
 storage_versions: dict[str, str]
 type MetadataFields = tuple[str, str, str, int, int, int, str, str, float, float, bytes]
 type MetadataQuery = tuple[bytes | None, bytes | None]
+type TransferPlan = tuple[
+    object, int, int, bytes, int, Iterable[tuple[bytes | None, Buffer]], Buffer, bool
+]
 
 def metadata_pack(
     key: str,
@@ -58,6 +61,19 @@ def transfer_column(
     offset: int,
     remove: Buffer | None,
     packed: Buffer,
+    /,
+) -> None: ...
+def transfer_columns(
+    source: RedisStore | SQLiteStore,
+    destination: RedisStore | SQLiteStore,
+    plans: Iterable[TransferPlan],
+    /,
+) -> None: ...
+def transfer_keys(
+    source: RedisStore | SQLiteStore,
+    destination: RedisStore | SQLiteStore,
+    keys: Iterable[str | bytes],
+    hashes: bool,
     /,
 ) -> None: ...
 def metadata_queries(
@@ -150,6 +166,22 @@ def apply(
 def build_stack(
     word: Word, stack: list[Column] | None, bindings: dict[str, object], /
 ) -> list[Column]: ...
+def operate_word(
+    word: Word, stack: list[Column], kind: str, bindings: dict[str, object], /
+) -> None: ...
+def word_quotations(word: Word, bindings: dict[str, object], /) -> list[Word]: ...
+def alphabet_label(index: int, /) -> str: ...
+def operate_column(
+    column: Column, kind: str, bindings: dict[str, object], /
+) -> None: ...
+def generate(
+    kind: str,
+    range_: Range,
+    values: Buffer,
+    bindings: dict[str, object],
+    value: float = ...,
+    /,
+) -> None: ...
 
 class Graph:
     def __init__(self, stack: list[Column], bindings: dict[str, object], /) -> None: ...

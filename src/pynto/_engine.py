@@ -45,6 +45,11 @@ def pandas_values(frame: pd.DataFrame) -> NDArray[np.float64]:
     return np.asarray(frame.to_numpy(dtype=np.float64, copy=False), dtype=np.float64)
 
 
+def column_values(values: np.ndarray) -> NDArray[np.float64]:
+    result = np.asarray(values, dtype=np.float64)
+    return result[:, None] if result.ndim == 1 else result
+
+
 def random_values(values: np.ndarray) -> None:
     values[:] = np.random.randn(values.shape[0])[:, None]
 
@@ -192,6 +197,10 @@ def prefetch_saved(
 _bindings: dict[str, object] = {
     'word_kinds': _word_kinds,
     'word_operate_methods': {class_: class_.operate for class_ in _word_kinds},
+    'word_build_stack': Word.build_stack,
+    'get_quotations': words.Combinator.get_quotations,
+    'alphabet_generator': words.HeaderAlphabetize.alphabet_generator,
+    'prepare_pandas': words._prepare_pandas,
     'generators': {
         'constant': words.Constant.generate,
         'random': words.RandomNormal.generate,
@@ -247,6 +256,7 @@ _bindings: dict[str, object] = {
     'date_fromordinal': datetime.date.fromordinal,
     'array_view': array_view,
     'pandas_values': pandas_values,
+    'column_values': column_values,
     'random_values': random_values,
     'bounds_callback': bounds_callback,
     'input_ranges': input_ranges,
@@ -272,6 +282,82 @@ _bindings['column_methods'] = {
 
 def build_stack(word: Word, stack: list[Column] | None = None) -> list[Column]:
     return _native.build_stack(word, stack, _bindings)
+
+
+def operate_word(word: Word, stack: list[Column], kind: str) -> None:
+    bindings = (
+        _bindings | {'get_client': database.get_client}
+        if kind == 'saved'
+        else _bindings
+    )
+    _native.operate_word(word, stack, kind, bindings)
+
+
+def word_quotations(word: Word) -> list[Word]:
+    return _native.word_quotations(word, _bindings)
+
+
+def generate(kind: str, range_: Range, values: np.ndarray, value: float = 0) -> None:
+    _native.generate(kind, range_, values, _bindings, value)
+
+
+def operate_column(column: Column, kind: str) -> None:
+    if (
+        kind == 'kernel'
+        and isinstance(column, words.GroupOperatorColumn)
+        and type(column.operation) is not Kernel
+    ):
+        data = column.input_values
+        if column.ascending:
+            column.operation(data, out=column.group_values)
+        else:
+            column.operation(data[::-1], out=column.group_values[::-1])
+    elif (
+        kind == 'reduction'
+        and isinstance(column, words.ReductionColumn)
+        and type(column.operation) is not Kernel
+    ):
+        inputs = column.input_values
+        values = column.operation(inputs)[:, None]
+        missing = np.all if column.ignore_nans else np.any
+        values[missing(np.isnan(inputs), axis=1)] = np.nan
+        column.values[:] = values
+    elif (
+        kind == 'rolling'
+        and isinstance(column, words.RollingColumn)
+        and type(column.operation) is not Kernel
+    ):
+        assert column.lookback is not None
+        data = column.input_values
+        mask = ~np.any(np.isnan(data), axis=1)
+        idx = np.flatnonzero(mask)
+        out = column.group_values
+        if len(idx) >= column.window and np.any(idx >= column.lookback):
+            start = np.flatnonzero(idx >= column.lookback)[0]
+            values = column.operation(data[mask], column.window)[start:]
+            if values.ndim == 1:
+                values = values[:, None]
+            out[(idx - column.lookback)[start:]] = values
+            if not np.all(mask):
+                idx = np.flatnonzero(~mask)
+                if np.any(idx >= column.lookback):
+                    start = np.flatnonzero(idx >= column.lookback)[0]
+                    out[(idx - column.lookback)[start:]] = np.nan
+        else:
+            out[:] = np.nan
+    elif (
+        kind == 'ffill'
+        and isinstance(column, words.FFillColumn)
+        and column.lookback < 0
+    ):
+        data = column.input_values.ravel()
+        idx = np.where(~np.isnan(data), np.arange(len(data)), 0)
+        np.maximum.accumulate(idx, out=idx)
+        column.values[:] = data[idx][column.lookback :][:, None]
+        if column.leave_end and len(data) > idx.max() + 1:
+            column.values[-(len(data) - idx.max() - 1) :] = np.nan
+    else:
+        _native.operate_column(column, kind, _bindings)
 
 
 def resolve_range(key: Indexer, bounds: Bounds | None) -> Range:

@@ -91,6 +91,7 @@ typedef struct {
 extern PyTypeObject PtGraphType;
 
 PyObject *pt_graph_binding(PtGraph *graph, const char *name);
+int pt_graph_initialize_node(PtGraph *graph, Py_ssize_t index, const char *native_kind);
 int pt_graph_range(PyObject *object, PtRange *range);
 PyObject *pt_graph_range_object(PtGraph *graph, PtRange range);
 int pt_graph_period(PyObject *periodicity);

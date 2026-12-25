@@ -4,7 +4,7 @@ import logging
 import os
 import sqlite3
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any, cast
 
@@ -15,6 +15,7 @@ from . import _native
 
 logger = logging.getLogger(__name__)
 SQLITE_DEFAULT_PATH = '.pynto/pynto.sqlite3'
+type _KeyMapping[T] = Mapping[str, T] | Mapping[bytes, T] | Mapping[str | bytes, T]
 
 
 class UnsupportedConnectionFeature(NotImplementedError):
@@ -57,7 +58,11 @@ class Batch(ABC):
     @abstractmethod
     def execute(self) -> list[Any]: ...
 
-    def hmset(self, key: str, mapping: dict[str, Any]) -> None:
+    def set(self, key: bytes, value: Any) -> None:
+        self.delete(key)
+        self.set_range(key, 0, value)
+
+    def hmset(self, key: str | bytes, mapping: _KeyMapping[Any]) -> None:
         raise UnsupportedConnectionFeature('Hash writes are not supported')
 
     def hmget(self, key: str, fields: Iterable[str]) -> None:
@@ -79,7 +84,7 @@ class Batch(ABC):
 
 class Connection(ABC):
     @abstractmethod
-    def set_members(self, set_key: str) -> list[bytes]: ...
+    def set_members(self, set_key: str | bytes) -> list[bytes]: ...
 
     @abstractmethod
     def set_members_by_prefix(self, set_key: str, prefix: str) -> list[bytes]: ...
@@ -99,13 +104,13 @@ class Connection(ABC):
     def pipeline(self) -> Batch:
         return self.batch()
 
-    def hmset(self, key: str, mapping: dict[str, Any]) -> None:
+    def hmset(self, key: str | bytes, mapping: _KeyMapping[Any]) -> None:
         raise UnsupportedConnectionFeature('Hash writes are not supported')
 
     def hmget(self, key: str, fields: Iterable[str]) -> list[bytes | None]:
         raise UnsupportedConnectionFeature('Hash reads are not supported')
 
-    def hgetall(self, key: str) -> dict[bytes, bytes]:
+    def hgetall(self, key: str | bytes) -> dict[bytes, bytes]:
         raise UnsupportedConnectionFeature('Hash reads are not supported')
 
     def hdel(self, key: str, field: str) -> None:
@@ -114,7 +119,7 @@ class Connection(ABC):
     def hash_keys(self, prefix: str = '') -> list[str]:
         raise UnsupportedConnectionFeature('Hash key listing is not supported')
 
-    def zadd(self, set_key: str, mapping: dict[str, float]) -> None:
+    def zadd(self, set_key: str | bytes, mapping: _KeyMapping[float]) -> None:
         raise UnsupportedConnectionFeature('Lexical set writes are not supported')
 
     def zrem(self, set_key: str, *members: str) -> None:
@@ -172,10 +177,13 @@ class _CommandBatch(Batch):
     def set_range(self, key: bytes, offset: int, value: Any) -> None:
         self._commands.append(('SETRANGE', key, offset, value))
 
+    def set(self, key: bytes, value: Any) -> None:
+        self._commands.append(('SET', key, value))
+
     def get_range(self, key: bytes, start: int, stop: int) -> None:
         self._commands.append(('GETRANGE', key, start, stop))
 
-    def hmset(self, key: str, mapping: dict[str, Any]) -> None:
+    def hmset(self, key: str | bytes, mapping: _KeyMapping[Any]) -> None:
         self._commands.append(self._connection._hash_command(key, mapping))
 
     def hmget(self, key: str, fields: Iterable[str]) -> None:
@@ -242,7 +250,7 @@ class _NativeConnection(Connection):
                 values[i] = dict(zip(fields[::2], fields[1::2], strict=True))
         return values
 
-    def set_members(self, set_key: str) -> list[bytes]:
+    def set_members(self, set_key: str | bytes) -> list[bytes]:
         return cast(list[bytes], self._execute([('ZRANGE', set_key, 0, -1)])[0])
 
     def set_members_by_prefix(self, set_key: str, prefix: str | bytes) -> list[bytes]:
@@ -251,24 +259,26 @@ class _NativeConnection(Connection):
     def get(self, key: bytes) -> bytes:
         return cast(bytes, self._execute([('GET', key)])[0])
 
-    def _hash_command(self, key: str, mapping: dict[str, Any]) -> tuple[object, ...]:
+    def _hash_command(
+        self, key: str | bytes, mapping: _KeyMapping[Any]
+    ) -> tuple[object, ...]:
         if not mapping:
             raise redis.exceptions.DataError("'hset' with no key value pairs")
         return ('HSET', key, *(item for pair in mapping.items() for item in pair))
 
-    def hmset(self, key: str, mapping: dict[str, Any]) -> None:
+    def hmset(self, key: str | bytes, mapping: _KeyMapping[Any]) -> None:
         self._execute([self._hash_command(key, mapping)])
 
     def hmget(self, key: str, fields: Iterable[str]) -> list[bytes | None]:
         return cast(list[bytes | None], self._execute([('HMGET', key, *fields)])[0])
 
-    def hgetall(self, key: str) -> dict[bytes, bytes]:
+    def hgetall(self, key: str | bytes) -> dict[bytes, bytes]:
         return cast(dict[bytes, bytes], self._execute([('HGETALL', key)])[0])
 
     def hdel(self, key: str, field: str) -> None:
         self._execute([('HDEL', key, field)])
 
-    def zadd(self, set_key: str, mapping: dict[str, float]) -> None:
+    def zadd(self, set_key: str | bytes, mapping: _KeyMapping[float]) -> None:
         values = tuple(
             item for member, score in mapping.items() for item in (score, member)
         )
@@ -547,7 +557,9 @@ class SQLiteConnection(_NativeConnection):
             raise self._error(error) from error
         return self._responses(commands, values)
 
-    def _hash_command(self, key: str, mapping: dict[str, Any]) -> tuple[object, ...]:
+    def _hash_command(
+        self, key: str | bytes, mapping: _KeyMapping[Any]
+    ) -> tuple[object, ...]:
         return (
             'HSET',
             key,
@@ -590,6 +602,11 @@ _NATIVE_HOOKS: dict[type[Connection], dict[str, object]] = {
             'batch',
             'get',
             'delete',
+            'hash_keys',
+            'lex_set_keys',
+            'hgetall',
+            'hmset',
+            'zadd',
         )
     }
     for cls in (RedisConnection, SQLiteConnection)

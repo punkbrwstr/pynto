@@ -232,24 +232,24 @@ static int registered_method(PtGraph *graph, PyObject *object, const char *name)
     return result;
 }
 
-static int initialize_node(PtGraph *graph, Py_ssize_t index)
+int pt_graph_initialize_node(PtGraph *graph, Py_ssize_t index, const char *native_kind)
 {
     PtGraphNode *node = &graph->nodes[index];
     PyObject *column = node->column;
     PyObject *kinds = pt_graph_binding(graph, "column_kinds");
     PyObject *kind = kinds ? PyDict_GetItemWithError(kinds, (PyObject *)Py_TYPE(column)) : NULL;
-    const char *name = kind ? PyUnicode_AsUTF8(kind) : "";
+    const char *name = native_kind ? native_kind : kind ? PyUnicode_AsUTF8(kind) : "";
     if (!kinds || !name || PyErr_Occurred()) return -1;
     node->kind = node->range_kind = PN_CALLBACK;
-    int default_bounds = method_is(graph, column, "get_bounds", "column_bounds");
-    int default_range = method_is(graph, column, "set_input_range", "column_input_range");
+    int default_bounds = native_kind ? 1 : method_is(graph, column, "get_bounds", "column_bounds");
+    int default_range = native_kind ? 1 : method_is(graph, column, "set_input_range", "column_input_range");
     if (default_bounds < 0 || default_range < 0) return -1;
     node->bounds_kind = default_bounds ? 0 : -1;
     PyObject *saved_type = pt_graph_binding(graph, "SavedColumn");
     int is_saved = saved_type ? PyObject_IsInstance(column, saved_type) : -1;
     if (is_saved < 0) return -1;
     if (!strcmp(name, "saved") || !strcmp(name, "pandas")
-        || (!kind && is_saved)) {
+        || (!native_kind && !kind && is_saved)) {
         if (PyErr_Occurred()) return -1;
         node->kind = node->range_kind = !strcmp(name, "pandas") ? PN_PANDAS : PN_SAVED;
         node->bounds_kind = !strcmp(name, "pandas")
@@ -400,7 +400,7 @@ static int initialize_node(PtGraph *graph, Py_ssize_t index)
             }
         }
     }
-    if (kind) {
+    if (kind && !native_kind) {
         int compute = registered_method(graph, column, "compute");
         int operate = registered_method(graph, column, "operate");
         int bounds = registered_method(graph, column, "get_bounds");
@@ -444,7 +444,7 @@ static int extend_graph(PtGraph *graph, Py_ssize_t first_column, Py_ssize_t firs
         Py_DECREF(sequence);
     }
     for (Py_ssize_t i = first_node; i < graph->node_count; ++i)
-        if (initialize_node(graph, i) < 0) return -1;
+        if (pt_graph_initialize_node(graph, i, NULL) < 0) return -1;
     return 0;
 }
 

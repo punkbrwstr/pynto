@@ -204,8 +204,23 @@ failed:
     return NULL;
 }
 
-static PyObject *quotations(WordBuilder *builder, PyObject *word)
+static PyObject *quotations(WordBuilder *builder, PyObject *word, int overrides)
 {
+    if (overrides) {
+        PyObject *actual = PyObject_GetAttrString(word, "get_quotations");
+        PyObject *expected = binding(builder, "get_quotations");
+        if (!actual || !expected) { Py_XDECREF(actual); return NULL; }
+        PyObject *implementation = PyMethod_Check(actual)
+            ? PyMethod_GET_FUNCTION(actual) : actual;
+        if (implementation != expected) {
+            PyObject *value = PyObject_CallNoArgs(actual);
+            Py_DECREF(actual);
+            PyObject *result = value ? PySequence_List(value) : NULL;
+            Py_XDECREF(value);
+            return result;
+        }
+        Py_DECREF(actual);
+    }
     PyObject *quotes = PyList_New(0);
     PyObject *current = PyObject_GetAttrString(word, "prev");
     PyObject *quotation = binding(builder, "Quotation");
@@ -222,7 +237,7 @@ static PyObject *quotations(WordBuilder *builder, PyObject *word)
             goto failed;
         }
         Py_DECREF(quoted);
-        --needed;
+        if (needed > 0) --needed;
         PyObject *previous = PyObject_GetAttrString(current, "prev");
         if (!previous) goto failed;
         Py_SETREF(current, previous);
@@ -240,7 +255,7 @@ failed:
     return NULL;
 }
 
-static int schedule_expression(WordBuilder *builder, PyObject *expression, PyObject *stack)
+static int schedule_default_expression(WordBuilder *builder, PyObject *expression, PyObject *stack)
 {
     PyObject *first = head(expression);
     if (!first) return -1;
@@ -249,16 +264,47 @@ static int schedule_expression(WordBuilder *builder, PyObject *expression, PyObj
     return result;
 }
 
+static int schedule_expression(WordBuilder *builder, PyObject *expression, PyObject *stack)
+{
+    PyObject *actual = PyObject_GetAttrString(expression, "build_stack");
+    PyObject *expected = binding(builder, "word_build_stack");
+    if (!actual || !expected) { Py_XDECREF(actual); return -1; }
+    PyObject *implementation = PyMethod_Check(actual)
+        ? PyMethod_GET_FUNCTION(actual) : actual;
+    int custom = implementation != expected;
+    Py_DECREF(actual);
+    return custom ? push_action(builder, 3, expression, stack)
+        : schedule_default_expression(builder, expression, stack);
+}
+
 static int schedule_combinator(WordBuilder *builder, const char *kind,
                                 PyObject *word, PyObject *stack)
 {
-    PyObject *quotes = quotations(builder, word);
-    if (!quotes) return -1;
-    Py_ssize_t n = PyList_GET_SIZE(stack), count = PyList_GET_SIZE(quotes);
-    int result = -1;
-    if (!strcmp(kind, "call") || !strcmp(kind, "ifexists")
+    if (!strcmp(kind, "repeat")) {
+        Py_ssize_t times = integer_attr(word, "times");
+        if (PyErr_Occurred()) return -1;
+        if (times <= 0) return 0;
+        PyObject *actual = PyObject_GetAttrString(word, "get_quotations");
+        PyObject *expected = binding(builder, "get_quotations");
+        if (!actual || !expected) { Py_XDECREF(actual); return -1; }
+        PyObject *implementation = PyMethod_Check(actual)
+            ? PyMethod_GET_FUNCTION(actual) : actual;
+        int custom = implementation != expected;
+        Py_DECREF(actual);
+        if (custom) {
+            for (Py_ssize_t i = 0; i < times; ++i)
+                if (push_action(builder, 2, word, stack) < 0) return -1;
+            return 0;
+        }
+    }
+    int conditional = !strcmp(kind, "call") || !strcmp(kind, "ifexists")
         || !strcmp(kind, "ifexistselse") || !strcmp(kind, "ifheaders")
-        || !strcmp(kind, "ifheaderselse")) {
+        || !strcmp(kind, "ifheaderselse");
+    PyObject *quotes = conditional ? NULL : quotations(builder, word, 1);
+    if (!conditional && !quotes) return -1;
+    Py_ssize_t n = PyList_GET_SIZE(stack), count = quotes ? PyList_GET_SIZE(quotes) : 0;
+    int result = -1;
+    if (conditional) {
         Py_ssize_t chosen = 0;
         int apply = 1;
         if (!strcmp(kind, "ifexists") || !strcmp(kind, "ifexistselse")) {
@@ -287,6 +333,9 @@ static int schedule_combinator(WordBuilder *builder, const char *kind,
             chosen = 1; apply = 1;
         }
         if (apply) {
+            quotes = quotations(builder, word, 1);
+            if (!quotes) goto done;
+            count = PyList_GET_SIZE(quotes);
             if (chosen >= count) {
                 PyErr_SetString(PyExc_AssertionError, "Missing quotation for combinator");
                 goto done;
@@ -381,7 +430,7 @@ static int schedule_combinator(WordBuilder *builder, const char *kind,
         Py_DECREF(order); Py_DECREF(groups);
     }
 done:
-    Py_DECREF(quotes);
+    Py_XDECREF(quotes);
     return result;
 }
 
@@ -647,11 +696,23 @@ static int saved_word(WordBuilder *builder, PyObject *word, PyObject *stack)
     return result;
 }
 
+static PyObject *alphabet_label(Py_ssize_t number)
+{
+    char buffer[32];
+    int position = 31;
+    buffer[position] = '\0';
+    do {
+        buffer[--position] = (char)('a' + number % 26);
+        number = number / 26 - 1;
+    } while (number >= 0);
+    return PyUnicode_FromString(buffer + position);
+}
+
 static int header_word(WordBuilder *builder, const char *kind,
                         PyObject *word, PyObject *stack)
 {
     Py_ssize_t n = PyList_GET_SIZE(stack);
-    PyObject *headers = NULL, *parameter = NULL, *replacement = NULL;
+    PyObject *headers = NULL, *parameter = NULL, *replacement = NULL, *alphabet = NULL;
     if (!strcmp(kind, "hset") || !strcmp(kind, "hsetall")) {
         headers = PyObject_GetAttrString(word, "headers");
         if (!headers) goto failed;
@@ -715,6 +776,18 @@ static int header_word(WordBuilder *builder, const char *kind,
             parameter = start && stop ? PySlice_New(start, stop, Py_None) : NULL;
             Py_XDECREF(start); Py_XDECREF(stop);
         }
+        if (!strcmp(kind, "halpha")) {
+            PyObject *actual = PyObject_GetAttrString(word, "alphabet_generator");
+            PyObject *expected = binding(builder, "alphabet_generator");
+            if (!actual || !expected) { Py_XDECREF(actual); goto failed; }
+            if (actual != expected) {
+                PyObject *value = PyObject_CallNoArgs(actual);
+                alphabet = value ? PyObject_GetIter(value) : NULL;
+                Py_XDECREF(value);
+                if (!alphabet) { Py_DECREF(actual); goto failed; }
+            }
+            Py_DECREF(actual);
+        }
         if (!parameter && strcmp(kind, "halpha")) goto failed;
         for (Py_ssize_t i = 0; i < n; ++i) {
             PyObject *column = PyList_GET_ITEM(stack, i);
@@ -726,27 +799,19 @@ static int header_word(WordBuilder *builder, const char *kind,
                 ? PyObject_CallMethod(parameter, "sub", "OO", replacement, old)
                 : PyObject_CallMethod(old, "replace", "OO", parameter, replacement);
             else if (!strcmp(kind, "hindex")) new_ = PyObject_GetItem(old, parameter);
-            else {
-                char buffer[32];
-                Py_ssize_t number = i;
-                int position = 31;
-                buffer[position] = '\0';
-                do {
-                    buffer[--position] = (char)('a' + number % 26);
-                    number = number / 26 - 1;
-                } while (number >= 0);
-                new_ = PyUnicode_FromString(buffer + position);
-            }
+            else new_ = alphabet ? PyIter_Next(alphabet) : alphabet_label(i);
+            if (!new_ && alphabet && !PyErr_Occurred())
+                PyErr_SetNone(PyExc_StopIteration);
             Py_DECREF(old);
             int error = !new_ || PyObject_SetAttrString(column, "header", new_) < 0;
             Py_XDECREF(new_);
             if (error) goto failed;
         }
     }
-    Py_XDECREF(headers); Py_XDECREF(parameter); Py_XDECREF(replacement);
+    Py_XDECREF(headers); Py_XDECREF(parameter); Py_XDECREF(replacement); Py_XDECREF(alphabet);
     return 0;
 failed:
-    Py_XDECREF(headers); Py_XDECREF(parameter); Py_XDECREF(replacement);
+    Py_XDECREF(headers); Py_XDECREF(parameter); Py_XDECREF(replacement); Py_XDECREF(alphabet);
     return -1;
 }
 
@@ -777,7 +842,10 @@ static int operate_word(WordBuilder *builder, const char *kind, PyObject *word, 
     if (!strcmp(kind, "saved")) return saved_word(builder, word, stack);
     if (!strcmp(kind, "pandas")) {
         PyObject *pandas = PyObject_GetAttrString(word, "pandas");
-        PyObject *headers = pandas ? PyObject_GetAttrString(pandas, "columns") : NULL;
+        PyObject *prepare = binding(builder, "prepare_pandas");
+        PyObject *prepared = pandas && prepare ? PyObject_CallOneArg(prepare, pandas) : NULL;
+        PyObject *headers = prepared ? PyObject_GetAttrString(pandas, "columns") : NULL;
+        Py_XDECREF(prepared);
         PyObject *group = new_group(builder, 0), *kwargs = PyDict_New();
         if (!pandas || !headers || !group || !kwargs
             || PyDict_SetItemString(kwargs, "pandas", pandas) < 0
@@ -855,7 +923,7 @@ static int operate_word(WordBuilder *builder, const char *kind, PyObject *word, 
         return result;
     }
     if (!strcmp(kind, "compose") || !strcmp(kind, "partial")) {
-        PyObject *quotes = quotations(builder, word), *expression = NULL;
+        PyObject *quotes = quotations(builder, word, 1), *expression = NULL;
         if (!quotes) return -1;
         if (!strcmp(kind, "partial")) {
             PyObject *classes = binding(builder, "classes");
@@ -891,26 +959,35 @@ static int operate_word(WordBuilder *builder, const char *kind, PyObject *word, 
     return numeric_word(builder, kind, word, stack);
 }
 
-PyObject *pt_build_stack(PyObject *module, PyObject *args)
+static int run_actions(WordBuilder *builder)
 {
-    (void)module;
-    PyObject *expression, *initial, *bindings;
-    if (!PyArg_ParseTuple(args, "OOO:build_stack", &expression, &initial, &bindings))
-        return NULL;
-    if (initial != Py_None && !PyList_Check(initial)) {
-        PyErr_SetString(PyExc_TypeError, "Word stack must be a list of Columns");
-        return NULL;
-    }
-    PyObject *stack = initial == Py_None ? PyList_New(0) : Py_NewRef(initial);
-    WordBuilder builder = { .bindings = bindings, .metadata = PyDict_New() };
-    if (!stack || !builder.metadata || schedule_expression(&builder, expression, stack) < 0)
-        goto failed;
-    while (builder.size) {
-        WordAction action = builder.items[--builder.size];
+    while (builder->size) {
+        WordAction action = builder->items[--builder->size];
         if (!action.run) {
             int result = list_extend(action.stack, action.value);
             Py_DECREF(action.value); Py_DECREF(action.stack);
-            if (result < 0) goto failed;
+            if (result < 0) return -1;
+            continue;
+        }
+        if (action.run == 2 || action.run == 3) {
+            PyDict_Clear(builder->metadata);
+            int result = -1;
+            if (action.run == 3) {
+                PyObject *value = PyObject_CallMethod(action.value, "build_stack", "O", action.stack);
+                result = value ? 0 : -1;
+                Py_XDECREF(value);
+            } else {
+                PyObject *quotes = quotations(builder, action.value, 1);
+                if (quotes) {
+                    if (PyList_GET_SIZE(quotes))
+                        result = schedule_expression(builder, PyList_GET_ITEM(quotes, 0), action.stack);
+                    else PyErr_SetString(PyExc_AssertionError, "Missing quotation for combinator");
+                }
+                Py_XDECREF(quotes);
+            }
+            PyDict_Clear(builder->metadata);
+            Py_DECREF(action.value); Py_DECREF(action.stack);
+            if (result < 0) return -1;
             continue;
         }
         PyObject *word = action.value;
@@ -919,19 +996,19 @@ PyObject *pt_build_stack(PyObject *module, PyObject *args)
             int called = truth_attr(word, "called");
             if (called < 0) { error = -1; break; }
             if (!called) {
-                PyDict_Clear(builder.metadata);
+                PyDict_Clear(builder->metadata);
                 PyObject *result = PyObject_CallNoArgs(word);
                 if (!result) { error = -1; break; }
                 Py_DECREF(result);
             }
-            PyObject *selected = select_columns(&builder, word, action.stack);
+            PyObject *selected = select_columns(builder, word, action.stack);
             PyObject *next = PyObject_GetAttrString(word, "next_");
-            PyObject *kinds = binding(&builder, "word_kinds");
+            PyObject *kinds = binding(builder, "word_kinds");
             PyObject *kind_object = kinds
                 ? PyDict_GetItemWithError(kinds, (PyObject *)Py_TYPE(word)) : NULL;
             const char *kind = kind_object ? PyUnicode_AsUTF8(kind_object) : NULL;
             if (kind) {
-                PyObject *implementations = binding(&builder, "word_operate_methods");
+                PyObject *implementations = binding(builder, "word_operate_methods");
                 PyObject *expected = implementations
                     ? PyDict_GetItemWithError(implementations, (PyObject *)Py_TYPE(word)) : NULL;
                 PyObject *actual = PyObject_GetAttrString(word, "operate");
@@ -946,19 +1023,19 @@ PyObject *pt_build_stack(PyObject *module, PyObject *args)
             if (!selected || !next || !kinds || PyErr_Occurred()) {
                 Py_XDECREF(selected); Py_XDECREF(next); error = -1; break;
             }
-            if (!kind || strcmp(kind, "saved")) PyDict_Clear(builder.metadata);
+            if (!kind || strcmp(kind, "saved")) PyDict_Clear(builder->metadata);
             int control = kind && (!strcmp(kind, "call") || !strcmp(kind, "map")
                 || !strcmp(kind, "repeat") || !strcmp(kind, "cleave")
                 || !strcmp(kind, "hmap") || !strncmp(kind, "if", 2));
             if (control) {
-                if (push_action(&builder, 1, next, action.stack) < 0
-                    || push_action(&builder, 0, selected, action.stack) < 0
-                    || schedule_combinator(&builder, kind, word, selected) < 0)
+                if (push_action(builder, 1, next, action.stack) < 0
+                    || push_action(builder, 0, selected, action.stack) < 0
+                    || schedule_combinator(builder, kind, word, selected) < 0)
                     error = -1;
                 Py_DECREF(next); Py_DECREF(selected);
                 break;
             }
-            if (operate_word(&builder, kind, word, selected) < 0
+            if (operate_word(builder, kind, word, selected) < 0
                 || list_extend(action.stack, selected) < 0)
                 error = -1;
             Py_DECREF(selected);
@@ -966,16 +1043,90 @@ PyObject *pt_build_stack(PyObject *module, PyObject *args)
             Py_SETREF(word, next);
         }
         Py_DECREF(word); Py_DECREF(action.stack);
-        if (error) goto failed;
+        if (error) return -1;
     }
-    Py_DECREF(builder.metadata);
-    PyMem_Free(builder.items);
+    return 0;
+}
+
+static void clear_builder(WordBuilder *builder)
+{
+    for (Py_ssize_t i = 0; i < builder->size; ++i) {
+        Py_DECREF(builder->items[i].value); Py_DECREF(builder->items[i].stack);
+    }
+    PyMem_Free(builder->items);
+    Py_XDECREF(builder->metadata);
+}
+
+PyObject *pt_build_stack(PyObject *module, PyObject *args)
+{
+    (void)module;
+    PyObject *expression, *initial, *bindings;
+    if (!PyArg_ParseTuple(args, "OOO:build_stack", &expression, &initial, &bindings))
+        return NULL;
+    if (!PyDict_Check(bindings) || (initial != Py_None && !PyList_Check(initial))) {
+        PyErr_SetString(PyExc_TypeError, "Word stack and bindings must be a list and dict");
+        return NULL;
+    }
+    PyObject *stack = initial == Py_None ? PyList_New(0) : Py_NewRef(initial);
+    WordBuilder builder = { .bindings = bindings, .metadata = PyDict_New() };
+    if (!stack || !builder.metadata || schedule_default_expression(&builder, expression, stack) < 0
+        || run_actions(&builder) < 0) Py_CLEAR(stack);
+    clear_builder(&builder);
     return stack;
-failed:
-    for (Py_ssize_t i = 0; i < builder.size; ++i) {
-        Py_DECREF(builder.items[i].value); Py_DECREF(builder.items[i].stack);
+}
+
+PyObject *pt_operate_word(PyObject *module, PyObject *args)
+{
+    (void)module;
+    PyObject *word, *stack, *bindings;
+    const char *kind;
+    if (!PyArg_ParseTuple(args, "OOsO:operate_word", &word, &stack, &kind, &bindings))
+        return NULL;
+    if (!PyList_Check(stack) || !PyDict_Check(bindings)) {
+        PyErr_SetString(PyExc_TypeError, "Word stack and bindings must be a list and dict");
+        return NULL;
     }
-    PyMem_Free(builder.items);
-    Py_XDECREF(builder.metadata); Py_XDECREF(stack);
-    return NULL;
+    WordBuilder builder = { .bindings = bindings, .metadata = PyDict_New() };
+    int result = -1;
+    PyObject *kinds = binding(&builder, "word_kinds");
+    PyObject *name = PyUnicode_FromString(kind);
+    PyObject *values = kinds && PyDict_Check(kinds) ? PyDict_Values(kinds) : NULL;
+    if (kinds && !PyDict_Check(kinds))
+        PyErr_SetString(PyExc_TypeError, "Word kind bindings must be a dict");
+    int valid = values && name ? PySequence_Contains(values, name) : -1;
+    Py_XDECREF(values); Py_XDECREF(name);
+    if (valid == 0) PyErr_SetString(PyExc_ValueError, "Unknown built-in Word operation");
+    if (builder.metadata && valid == 1) {
+        int control = !strcmp(kind, "call") || !strcmp(kind, "map")
+            || !strcmp(kind, "repeat") || !strcmp(kind, "cleave")
+            || !strcmp(kind, "hmap") || !strncmp(kind, "if", 2);
+        result = control ? schedule_combinator(&builder, kind, word, stack)
+            : operate_word(&builder, kind, word, stack);
+        if (!result) result = run_actions(&builder);
+    }
+    clear_builder(&builder);
+    return result < 0 ? NULL : Py_NewRef(Py_None);
+}
+
+PyObject *pt_word_quotations(PyObject *module, PyObject *args)
+{
+    (void)module;
+    PyObject *word, *bindings;
+    if (!PyArg_ParseTuple(args, "OO:word_quotations", &word, &bindings)) return NULL;
+    if (!PyDict_Check(bindings)) {
+        PyErr_SetString(PyExc_TypeError, "Word bindings must be a dict"); return NULL;
+    }
+    WordBuilder builder = { .bindings = bindings };
+    return quotations(&builder, word, 0);
+}
+
+PyObject *pt_alphabet_label(PyObject *module, PyObject *value)
+{
+    (void)module;
+    Py_ssize_t index = PyLong_AsSsize_t(value);
+    if (PyErr_Occurred()) return NULL;
+    if (index < 0) {
+        PyErr_SetString(PyExc_ValueError, "Alphabet index must be nonnegative"); return NULL;
+    }
+    return alphabet_label(index);
 }

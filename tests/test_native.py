@@ -14,7 +14,8 @@ import numpy as np
 import pandas as pd
 
 import pynto as pt
-from pynto import _engine, _native, database
+from pynto import _engine, _native, database, words
+from pynto._kernels import Kernel
 from pynto.base import Column, SavedColumn, Word
 from pynto.connection import SQLiteConnection
 from pynto.periods import Periodicity, Range
@@ -374,16 +375,16 @@ class TestNativeGraph(unittest.TestCase):
             SuppliedColumns([first]).values[0]
 
     def test_timestamp_units_match_pandas_for_each_periodicity(self):
-        from pynto.words import Timestamp
-
         for period in Periodicity:
             if period is Periodicity.H:
                 continue
             with self.subTest(period=period):
                 range_ = Range(-20, 80, period)
-                expected = np.empty((len(range_), 1), order='F')
-                Timestamp.generate(range_, expected)
+                expected = range_.to_index().view('int').astype(np.float64)[:, None]
                 np.testing.assert_array_equal(pt.timestamp.values[range_], expected)
+                direct = np.empty_like(expected)
+                words.Timestamp.generate(range_, direct)
+                np.testing.assert_array_equal(direct, expected)
 
     def test_tied_rank_order_matches_existing_numpy_contract(self):
         data = np.random.default_rng(42).integers(0, 4, size=(5, 40)).astype(float)
@@ -440,6 +441,247 @@ assert (pt.c(1, 2) + pt.neg.cols[:] + pt.rev).values[0].tolist() == [[41.0, 42.0
         word = CustomRoot('custom-root', pt.vocabulary.vocab)
         np.testing.assert_array_equal(word.values[0], [[17]])
         self.assertEqual(calls, ['build'])
+
+
+class TestNativeDefaultOperations(unittest.TestCase):
+    def test_builtin_super_word_operations_use_native_stack_handlers(self):
+        calls = []
+
+        class CustomReverse(words.Reverse):
+            def operate(self, stack):
+                calls.append('reverse')
+                super().operate(stack)
+
+        word = CustomReverse('custom', pt.vocabulary.vocab, slice(0, 2))
+        with patch.object(
+            _native, 'operate_word', wraps=_native.operate_word
+        ) as native:
+            actual = (pt.c(1, 2, 3) + word).values[0]
+        np.testing.assert_array_equal(actual, [[3, 2, 1]])
+        self.assertEqual(calls, ['reverse'])
+        self.assertEqual(native.call_count, 1)
+
+    def test_builtin_super_column_operations_do_not_reexecute_inputs(self):
+        calls = []
+
+        def generate(range_, values):
+            calls.append('generate')
+            values[:] = 5
+
+        @dataclass(kw_only=True, eq=False)
+        class CustomNeg(words.GroupOperatorColumn):
+            def operate(self):
+                calls.append('neg')
+                super().operate()
+                self.group_values[:] += 2
+
+        source = words.GeneratorColumn(header='source', generator=generate)
+        column = CustomNeg(header='result', operation=Kernel('neg'))
+        column.shared.open_inputs.append(source)
+        with patch.object(
+            Kernel, '__call__', side_effect=AssertionError('Python kernel wrapper')
+        ):
+            actual = SuppliedColumns([column]).values[Range(0, 8, Periodicity.B)]
+        np.testing.assert_array_equal(actual, np.full((8, 1), -3))
+        self.assertEqual(calls, ['generate', 'neg'])
+
+    def test_builtin_pandas_super_operation_initializes_all_group_columns(self):
+        @dataclass(kw_only=True, eq=False)
+        class CustomPandas(words.PandasColumn):
+            def operate(self):
+                self.group_values[:] = 123
+                super().operate()
+
+        frame = pd.DataFrame(
+            [[1.0, 2.0], [3.0, 4.0]],
+            columns=['a', 'b'],
+            index=Periodicity.B[1:3].to_index(),
+        )
+        group = words.GroupShared(allow_drops=False)
+        columns = [
+            CustomPandas(header, pandas=frame, round_=False, group=group)
+            for header in frame.columns
+        ]
+        actual = SuppliedColumns(columns).values[Range(0, 4, Periodicity.B)]
+        np.testing.assert_array_equal(
+            actual, [[np.nan, np.nan], [1, 2], [3, 4], [np.nan, np.nan]]
+        )
+
+    def test_inherited_combinator_and_header_hooks_remain_overridable(self):
+        class CustomCall(words.Call):
+            def get_quotations(self):
+                return [super().get_quotations()[0] + pt.inc]
+
+        class CustomAlphabet(words.HeaderAlphabetize):
+            @staticmethod
+            def alphabet_generator():
+                yield 'custom-a'
+                yield 'custom-b'
+
+        call = CustomCall('custom-call', pt.vocabulary.vocab)
+        np.testing.assert_array_equal((~pt.c(2) + call).values[0], [[3]])
+        alphabet = CustomAlphabet('custom-alphabet', pt.vocabulary.vocab)
+        actual = (pt.c(1, 2) + alphabet).rows[0]
+        self.assertEqual(actual.columns.tolist(), ['custom-a', 'custom-b'])
+        np.testing.assert_array_equal(actual.to_numpy(), [[1, 2]])
+
+    def test_super_operations_preserve_history_resampling_and_group_shapes(self):
+        x = np.arange(90, dtype=float)
+        frame = pd.DataFrame(
+            {'a': x + np.sin(x), 'b': np.cos(x / 3) + x / 4},
+            index=Periodicity.B[:90].to_index(),
+        )
+        frame.iloc[[2, 5, 7], 0] = np.nan
+        source = pt.from_pandas(frame)
+        vocab = pt.vocabulary.vocab
+        cases = [
+            ('start', words.SetStart('start', vocab)(2), Range(4, 10, Periodicity.B)),
+            (
+                'start-earlier',
+                words.SetStart('start', vocab)(-2),
+                Range(4, 10, Periodicity.B),
+            ),
+            (
+                'fillfirst',
+                words.FillFirst('first', vocab)(3),
+                Range(4, 10, Periodicity.B),
+            ),
+            ('ffill', words.FFill('ffill', vocab)(3), Range(4, 10, Periodicity.B)),
+            (
+                'join',
+                words.Join('join', vocab)(Periodicity.B[6][-1]),
+                Range(4, 10, Periodicity.B),
+            ),
+            (
+                'join-before',
+                words.Join('join', vocab)(Periodicity.B[6][-1]),
+                Range(0, 4, Periodicity.B),
+            ),
+            (
+                'join-after',
+                words.Join('join', vocab)(Periodicity.B[6][-1]),
+                Range(8, 12, Periodicity.B),
+            ),
+            (
+                'reduction',
+                words.Reduction('sum', vocab, Kernel('add', mode=1))(True),
+                Range(4, 10, Periodicity.B),
+            ),
+            (
+                'rolling-correlation',
+                words.RollingReduction('cor', vocab, Kernel('cor', mode=3))(3),
+                Range(4, 10, Periodicity.B),
+            ),
+            (
+                'periodicity',
+                words.SetPeriodicity('period', vocab)(Periodicity.B),
+                Range(0, 2, Periodicity.M),
+            ),
+        ]
+        for name, operation, range_ in cases:
+            with self.subTest(operation=name):
+                word = source + operation.cols[:]
+                expected = word.values[range_]
+                stack = word.build_stack()
+                base = type(stack[0])
+
+                class CustomColumn(base):
+                    def operate(self):
+                        super().operate()
+
+                for column in stack:
+                    column.__class__ = CustomColumn
+                actual = SuppliedColumns(stack).values[range_]
+                np.testing.assert_array_equal(actual, expected)
+
+    def test_kernel_subclass_callables_are_not_treated_as_native_descriptors(self):
+        class CustomKernel(Kernel):
+            def __call__(self, data, *, out):
+                out[:] = data + 10
+
+        operation = words.GroupOperator(
+            'custom-kernel', pt.vocabulary.vocab, CustomKernel('neg'), slice(None)
+        )
+        np.testing.assert_array_equal((pt.c(1, 2) + operation).values[0], [[11, 12]])
+
+    def test_super_operation_rejects_short_inputs_before_writing_output(self):
+        @dataclass(kw_only=True, eq=False)
+        class ShortInput(words.GroupOperatorColumn):
+            @property
+            def input_values(self):
+                return super().input_values[:-1]
+
+        source = words.GeneratorColumn(
+            header='source', generator=lambda range_, values: values.fill(5)
+        )
+        column = ShortInput(header='result', operation=Kernel('neg'))
+        column.shared.open_inputs.append(source)
+        with self.assertRaises(ValueError) as error:
+            SuppliedColumns([column]).values[Range(0, 8, Periodicity.B)]
+        self.assertIn('input and output lengths', str(error.exception.__cause__))
+
+    def test_repeat_quotation_override_runs_once_per_iteration(self):
+        calls = []
+
+        class CustomRepeat(words.Repeat):
+            def get_quotations(self):
+                calls.append(len(calls) + 1)
+                return [pt.c(calls[-1])]
+
+        repeat = CustomRepeat('custom-repeat', pt.vocabulary.vocab)(3)
+        np.testing.assert_array_equal(repeat.values[0], [[1, 2, 3]])
+        self.assertEqual(calls, [1, 2, 3])
+        repeat = CustomRepeat('custom-repeat', pt.vocabulary.vocab)(0)
+        self.assertIsNone(repeat.values[0])
+        self.assertEqual(calls, [1, 2, 3])
+
+    def test_quoted_custom_build_stack_override_can_call_super(self):
+        calls = []
+
+        class CustomBuild(Word):
+            def build_stack(self, stack=None):
+                calls.append('build')
+                stack = super().build_stack(stack)
+                stack.append(
+                    words.GeneratorColumn(
+                        header='custom', generator=lambda range_, values: values.fill(7)
+                    )
+                )
+                return stack
+
+        class CustomCall(words.Call):
+            def operate(self, stack):
+                super().operate(stack)
+
+        for call_type in (words.Call, CustomCall):
+            with self.subTest(call_type=call_type):
+                source = CustomBuild('custom-source', pt.vocabulary.vocab, slice(-1, 0))
+                call = call_type('call', pt.vocabulary.vocab)
+                np.testing.assert_array_equal((~source + call).values[0], [[7]])
+        self.assertEqual(calls, ['build', 'build'])
+
+    def test_conditional_quotation_hooks_run_after_the_predicate(self):
+        calls = []
+
+        class CustomIf(words.IfHeaders):
+            def get_quotations(self):
+                calls.append('quotation')
+                return [pt.c(7)]
+
+        for apply in (False, True):
+            calls.clear()
+
+            def predicate(headers):
+                calls.append('predicate')
+                return apply
+
+            word = CustomIf('custom-if', pt.vocabulary.vocab)(predicate)
+            np.testing.assert_array_equal(
+                (pt.c(1) + word).values[0], [[1, 7]] if apply else [[1]]
+            )
+            self.assertEqual(
+                calls, ['predicate', 'quotation'] if apply else ['predicate']
+            )
 
 
 class TestNativeDatabase(unittest.TestCase):

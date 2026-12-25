@@ -89,6 +89,11 @@ static PyObject *new_buffer(PyObject *module, PyObject *size)
 
 static PyMethodDef methods[] = {
     { "build_stack", pt_build_stack, METH_VARARGS, "Build Word graphs with an iterative stack machine." },
+    { "operate_word", pt_operate_word, METH_VARARGS, "Apply a built-in Word to an already selected stack." },
+    { "word_quotations", pt_word_quotations, METH_VARARGS, "Read the default combinator quotations." },
+    { "alphabet_label", pt_alphabet_label, METH_O, "Return a zero-based alphabetic column label." },
+    { "operate_column", pt_operate_column, METH_VARARGS, "Apply a built-in Column operation to existing callback buffers." },
+    { "generate", pt_generate, METH_VARARGS, "Generate deterministic values into a float64 buffer." },
     { "apply", pt_apply, METH_VARARGS, "Run a numerical kernel over float64 buffers." },
     { "buffer", new_buffer, METH_O, "Allocate an aligned, owned result buffer." },
     { NULL, NULL, 0, NULL }
