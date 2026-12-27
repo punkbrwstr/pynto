@@ -113,6 +113,7 @@ jobs:
         run: python -m pip install ".[dev]"
       - name: Address and undefined-behavior checks
         env:
+          PYNTO_CI_DIAGNOSTICS: "1"
           PYTHONMALLOC: malloc
           ASAN_OPTIONS: detect_leaks=0:strict_string_checks=1:halt_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1

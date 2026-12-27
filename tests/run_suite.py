@@ -20,6 +20,10 @@ def main() -> None:
                 str(Path(__file__).parent), pattern='test*.py'
             )
             result = unittest.TextTestRunner(verbosity=1).run(suite)
+            if os.environ.get('PYNTO_CI_DIAGNOSTICS'):
+                for case, trace in result.failures + result.errors:
+                    message = trace[-1500:].replace('%', '%25').replace('\n', '%0A')
+                    print(f'::error::{case.id()} {message}', flush=True)
         finally:
             pt.db.connection.close()
         raise SystemExit(not result.wasSuccessful())
