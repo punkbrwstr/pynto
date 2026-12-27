@@ -69,6 +69,21 @@ class ComputeColumn(Column):
 
 
 class TestNativeGraph(unittest.TestCase):
+    def test_nested_constant_maps(self):
+        word = (
+            pt.r4 + ~pt.add.cols[:] + pt.call.copy
+            + ~pt.div + pt.partial + pt.map.copy
+            + ~pt.div + pt.partial + pt.map
+        )
+        expected = np.tile([0, 2, 4, 6, 0, 1 / 3, 2 / 3], (17, 1))
+        np.testing.assert_array_equal(word.values[0:17], expected)
+
+    def test_constant_arithmetic_stops_at_varying_input(self):
+        frame = pd.DataFrame({'x': [3., 5., np.nan]}, index=Periodicity.B[:3].to_index())
+        constant = pt.c(7, 3) + pt.sub + 2 + pt.mul
+        word = pt.from_pandas(frame) + constant.local + pt.add + 2 + pt.div
+        np.testing.assert_array_equal(word.values[:], (frame.to_numpy() + 8) / 2)
+
     def test_deep_graph_uses_flat_schedule_and_reuses_scratch(self):
         depth = sys.getrecursionlimit() + 101
         evaluator = (pt.c(1) + ~pt.neg + pt.repeat(depth)).values

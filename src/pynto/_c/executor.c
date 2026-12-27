@@ -334,7 +334,10 @@ static int native_task(PtGraph *graph, PtTask *task, double timestamp_scale)
         else if (node->range_kind != PN_JOIN && source.rows != input_rows) return -4;
     }
     switch (node->kind) {
-    case PN_CONSTANT: fill_array(out, node->value); return 0;
+    case PN_CONSTANT:
+        task->constant_rows = !task->pinned;
+        fill_array(out, node->value);
+        return 0;
     case PN_ORDINAL:
         for (ptrdiff_t c = 0; c < out.columns; ++c)
             for (ptrdiff_t r = 0; r < out.rows; ++r)
@@ -363,6 +366,29 @@ static int native_task(PtGraph *graph, PtTask *task, double timestamp_scale)
     case PN_PANDAS: return pandas_values(node, task, workspace);
     case PN_KERNEL: {
         PtKernel kernel = node->kernel;
+        // Evaluate row-independent arithmetic once when every input is constant.
+        // Pinned arrays can be exposed to Python and changed between tasks.
+        if (kernel.mode == PT_REDUCTION && kernel.op >= PT_ADD && kernel.op <= PT_DIV
+            && out.columns == 1 && out.rows > 1 && input_rows == out.rows
+            && task->dependency_count) {
+            Py_ssize_t i = 0;
+            for (; i < task->dependency_count; ++i) {
+                PtDependency *dep = &task->dependencies[i];
+                if (!dep->active || !graph->tasks[dep->task].constant_rows) break;
+            }
+            if (i == task->dependency_count) {
+                PtArray single = out;
+                single.rows = 1;
+                int status = pt_kernel_run(kernel, inputs, 1, task->dependency_count, single,
+                                           (PtWorkspace){workspace, workspace_size, 0});
+                if (status) return status;
+                double value;
+                memcpy(&value, out.data, sizeof(value));
+                fill_array(out, value);
+                task->constant_rows = !task->pinned;
+                return 0;
+            }
+        }
         if (kernel.mode != PT_SCAN && !kernel.ascending && input_rows) {
             for (Py_ssize_t i = 0; i < task->dependency_count; ++i) {
                 inputs[i].data += (input_rows - 1) * inputs[i].stride;

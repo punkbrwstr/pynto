@@ -54,7 +54,7 @@ typedef struct {
     Py_ssize_t node, dependency_count;
     PtDependency *dependencies;
     PtRange range, source_range;
-    int resampler, state, prepared, pinned, borrowed, direct;
+    int resampler, state, prepared, pinned, borrowed, direct, constant_rows;
     Py_ssize_t position, last_use, offset, bytes, request;
     int64_t offset_rows;
     PtArray output;
