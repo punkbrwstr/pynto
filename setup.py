@@ -55,7 +55,7 @@ if system_libraries:
         if pkg_config is None:
             raise RuntimeError('PYNTO_USE_SYSTEM_LIBS=1 requires pkg-config')
         flags = subprocess.check_output(
-            [pkg_config, '--cflags', '--libs', 'hiredis>=1.2.0', 'sqlite3>=3.34.0'],
+            [pkg_config, '--cflags', '--libs', 'hiredis >= 1.2.0', 'sqlite3 >= 3.34.0'],
             text=True,
         )
         for flag in shlex.split(flags):
