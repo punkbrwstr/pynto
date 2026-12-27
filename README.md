@@ -26,10 +26,12 @@ Here's a program to calculate deviations from moving average for each column in 
 ```
 
 ## Why pynto?
- - Expressive: Pythonic syntax; Combinatory logic for modular, reusable code
- - Performant: Memoization to eliminate duplicate operations
- - Batteries included:  Built-in time series database
- - Interoperable: Seamless integration with Pandas/numpy
+
+- **Expressive** — Compose small, reusable operations into complex calculations using Python and combinatory logic.
+- **Lazy** — Define calculations once and evaluate them over any date range. pynto automatically includes the history needed for rolling averages, lags and other calculations.
+- **Fast** — A native C engine optimizes computation graphs, reuses shared results and limits evaluation to the data needed.
+- **Batteries included** — Store and incrementally update time series in the built-in database.
+- **Interoperable** — Work directly with pandas DataFrames and NumPy arrays.
 
 ## Get pynto
 ```
@@ -210,6 +212,8 @@ and strided writes can require assembly/copies. Socket/RESP processing and SQLit
 internal transfers are not zero-copy. `connection.stats()` reports commands,
 batches, received bytes, I/O time, connections, write/result copies, and borrowed
 result bytes; these counters do not count every library or pandas allocation.
+
+### Metadata caching
 
 By default saved-key metadata prefetch stops at Word and header callbacks.
 For a short read operation such as building a report, use an explicit scope
