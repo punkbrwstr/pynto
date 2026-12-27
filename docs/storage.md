@@ -60,8 +60,7 @@ but previously completed batches are not rolled back if a later batch fails.
 Metadata objects per input, preserving input order and duplicates. Missing keys
 raise in input order. Covered/repeated queries are deduplicated and current/legacy
 metadata lookups are sent in bounded groups of at most 512 prefix queries.
-Ingen's MarketWord and MarketIndex use bulk metadata; static whole-hash reads
-deduplicate and pipeline their requests. Financial calculations are unchanged.
+Bulk whole-hash reads deduplicate and pipeline their requests.
 
 Redis keys and records have not migrated: `p2m` still contains packed metadata,
 data keys are `b'p2d:' + UUID.bytes`, and the 270-byte current and 558-byte legacy
@@ -73,7 +72,7 @@ retained. Partial prepends preserve the existing tail, and overwrite input is
 validated before existing records are removed.
 
 `pynto.connection`, `Db.connection`, batches/pipelines, hashes, lexical sets, and
-the public connection methods used by Ingen are retained as thin facades. Custom
+the public connection methods are retained as thin facades. Custom
 connections, subclasses, replaced methods, and `_req` hooks retain the Python
 compatibility path rather than being bypassed by native evaluation.
 

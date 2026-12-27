@@ -103,26 +103,6 @@ Eligible reads can borrow the underlying data buffer. See [storage details](http
 for copy behavior, [metadata caching](https://github.com/punkbrwstr/pynto/blob/main/docs/storage.md#metadata-caching)
 and [migration from AWS backends](https://github.com/punkbrwstr/pynto/blob/main/docs/storage.md#migration-from-aws-backends).
 
-## Performance
-
-The [native C engine](https://github.com/punkbrwstr/pynto/blob/main/docs/native-execution.md) plans the input ranges needed
-for each calculation, shares identical source requests and reuses memory as
-intermediate results become unnecessary. For repeated queries over different
-dates, [compile the expression](https://github.com/punkbrwstr/pynto/blob/main/README.md#row-indexers) once to reuse its column stack.
-
-These historical measurements compare the native calculation engine with
-pynto’s earlier Python engine at `627d743`, before native storage was added.
-Times are medians of five calls on Windows x64 with CPython 3.13.5.
-
-| Workload | Result shape | Reference | Native | Speedup |
-| --- | ---: | ---: | ---: | ---: |
-| Synthetic, in-memory | 3000 x 32 | 70.88 ms | 7.14 ms | 9.92x |
-| Amova, replay | 252 x 10314 | 1.724 s | 0.769 s | 2.24x |
-| Whole scoped macro forecast, replay | 1344 x 66 | 846.34 ms | 730.89 ms | 1.16x |
-
-See [benchmarks](https://github.com/punkbrwstr/pynto/blob/main/docs/benchmarks.md) for reproduction commands, workload
-details and separate storage results, including cases where reads slowed down.
-
 ## Reference
 
 ### Composing words
