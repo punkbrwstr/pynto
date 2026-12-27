@@ -383,7 +383,9 @@ def resolve_range(key: Indexer, bounds: Bounds | None) -> Range:
 
 def evaluate(evaluator: Evaluator, key: Indexer) -> pd.DataFrame | np.ndarray | None:
     started = time.perf_counter()
-    stack = evaluator.word.build_stack()
+    stack = evaluator._stack
+    if stack is None:
+        stack = evaluator.word.build_stack()
     built = time.perf_counter()
     graph = _native.Graph(stack, _bindings)
     range_ = resolve_range(key, graph.bounds())

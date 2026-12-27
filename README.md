@@ -478,6 +478,21 @@ To evaluate your expression, you use a row indexer.  Specify rows by date range 
 2021-06-02     100.0
 ```
 
+When a report evaluates the same expression over several ranges, call
+`.rows.compile()` or `.values.compile()` once to reuse its column stack.
+
+```python
+rows = (pt.load('prices') + pt.rret.cols[:]).rows.compile()
+january = rows['2025-01-01':'2025-02-01']
+february = rows['2025-02-01':'2025-03-01']
+```
+
+Each query creates a new evaluation graph and reads data again. Compilation
+captures column selection, source metadata and any custom stack-building work.
+Keep the evaluator local to one sequential operation and recompile if source
+columns, date bounds, database or expression change. Replacing a saved frame
+also requires recompilation because it assigns new storage identifiers.
+
 ## Quotations and Combinators
 Combinators are higher-order functions that allow pynto to do more complicated things like branching and looping.  Combinators operate on quotations, expressions that are pushed to the stack instead of operating on the stack.  Use the `~` operator to create a quotation from a word or expression.  The `map` combinator applies a quotation at the top of the stack over each column below in the stack.
 ```

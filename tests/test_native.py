@@ -693,6 +693,28 @@ class TestNativeDatabase(unittest.TestCase):
         self.addCleanup(self.connection.close)
         self.addCleanup(client_patch.stop)
 
+    def test_compiled_rows_reuse_stack_but_read_current_values(self):
+        frame = pd.DataFrame({'a': [1., 2., 3.]}, index=Periodicity.B[:3].to_index())
+        self.client['series'] = frame
+        word = pt.load('series') + pt.inc
+        with patch.object(_engine, 'build_stack', wraps=_engine.build_stack) as build:
+            rows = word.rows.compile()
+            first = rows[:2]
+            self.client['series'] = frame * 10
+            second = rows[1:3]
+            build.assert_called_once_with(word, None)
+        pd.testing.assert_frame_equal(first, frame.iloc[:2] + 1)
+        pd.testing.assert_frame_equal(second, frame.iloc[1:] * 10 + 1)
+        self.assertEqual(rows.stats['unique_requests'], 1)
+
+    def test_compiled_values_preserve_empty_stacks_and_range_changes(self):
+        values = (pt.c(2) + pt.cadd).values.compile()
+        np.testing.assert_array_equal(values[0:3], [[2.], [4.], [6.]])
+        np.testing.assert_array_equal(values[1:2], [[2.]])
+        empty = pt.id.values.compile()
+        with patch.object(_engine, 'build_stack', side_effect=AssertionError):
+            self.assertIsNone(empty[:])
+
     def test_float_sources_are_borrowed_and_requests_deduplicated(self):
         data = np.arange(1, 17, dtype=float)
         frame = pd.DataFrame({'a': data}, index=Periodicity.B[:16].to_index())

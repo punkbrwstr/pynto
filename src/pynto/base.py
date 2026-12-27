@@ -567,6 +567,17 @@ class Evaluator:
         self.word = word
         self.values_only = values_only
         self.stats: dict[str, int | float] = {}
+        self._stack: list[Column] | None = None
+
+    def compile(self) -> Evaluator:
+        """Build the column stack once for sequential queries against stable metadata.
+
+        Each query reads values again. Recompile after changing the expression,
+        database, source columns or their date bounds, or replacing a frame.
+        """
+        compiled = Evaluator(self.word, self.values_only)
+        compiled._stack = self.word.build_stack()
+        return compiled
 
     def __getitem__(self, key: slice | int | str | Range) -> Any:
         from ._engine import evaluate
