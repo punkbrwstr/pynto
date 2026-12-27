@@ -191,7 +191,34 @@ def prefetch_saved(
         keys[current.key] = None
         current = current.next_
     metadata = database._prefetch_metadata(db, list(keys))
-    return None if metadata is None else dict(zip(keys, metadata))
+    if metadata is None:
+        return None
+    result = dict(zip(keys, metadata))
+
+    # Only narrow this load when the very next word discards all nonmatches.
+    # The normal selector still runs, including on any pre-existing stack.
+    keep = word.next_
+    if (
+        type(keep) is Word
+        and keep.name == 'keep'
+        and keep.discard_excluded
+        and not keep.inverse_selection
+        and not keep.copy_selected
+        and keep.filters
+        and len(keep.filters) == 1
+        and isinstance(keep.filters[0], str)
+        and 'operate' not in vars(keep)
+        and len(metadata[0]) > 1
+    ):
+        match = re.compile(keep.filters[0]).match
+        selected = [
+            md for md in metadata[0]
+            if match(f'{md.col_header}${md.row_header}' if md.row_header else md.col_header)
+        ]
+        # An empty metadata list signals a missing database key to the builder.
+        if selected:
+            result[word.key] = selected
+    return result
 
 
 _bindings: dict[str, object] = {

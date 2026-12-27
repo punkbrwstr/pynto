@@ -6,8 +6,9 @@ import os
 import re
 import struct
 import uuid
-from collections.abc import Buffer, Iterable, Sequence
-from contextlib import closing
+from collections.abc import Buffer, Iterable, Iterator, Sequence
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
 from operator import attrgetter
@@ -43,6 +44,28 @@ COPY_BATCH_SIZE = 100
 logger = logging.getLogger(__name__)
 
 _CLIENT: Db | None = None
+
+
+type _MetadataCache = dict[tuple[Db, str], list[Metadata]]
+_metadata_caches: ContextVar[tuple[_MetadataCache, ...]] = ContextVar(
+    'pynto_metadata_caches', default=()
+)
+
+
+@contextmanager
+def metadata_cache() -> Iterator[None]:
+    """Reuse saved column metadata for a short read operation, never the values."""
+    token = _metadata_caches.set((*_metadata_caches.get(), {}))
+    try:
+        yield
+    finally:
+        _metadata_caches.reset(token)
+
+
+def _invalidate_metadata() -> None:
+    # A write in a nested scope must also invalidate its enclosing scopes.
+    for cache in _metadata_caches.get():
+        cache.clear()
 
 
 def get_client() -> Db:
@@ -195,6 +218,7 @@ def _copy_data(
     clear: bool = False,
     auxiliary_prefix: str | None = None,
 ) -> None:
+    _invalidate_metadata()
     if clear:
         if _same_database(source.connection, destination.connection):
             raise ValueError('Cannot clear the source connection during a copy')
@@ -249,6 +273,7 @@ def _sync_data(
     clear: bool = False,
     auxiliary_prefix: str | None = None,
 ) -> SyncResult:
+    _invalidate_metadata()
     if clear:
         if _same_database(source.connection, destination.connection):
             raise ValueError('Cannot clear the source connection during a sync')
@@ -860,10 +885,7 @@ class Db:
                 for name in ('split_key', 'make_safe')
             )
         ):
-            prefixes, queries, responses = _native_metadata_query(connection, requested)
-            return _native.metadata_select(
-                requested, queries, prefixes, responses, Metadata._from_native
-            )
+            return _read_metadata(self, connection, requested, allow_missing=False)
         packed_by_prefix: dict[str, list[bytes]] = {}
         result = []
         for key in requested:
@@ -919,6 +941,7 @@ class Db:
         return pd.concat(cols, axis=1)
 
     def delete_all(self) -> None:
+        _invalidate_metadata()
         if self.connection.clear():
             return
         packed_members = self.connection.set_members(INDEX)
@@ -938,6 +961,7 @@ class Db:
     def __setitem__(
         self, key: str | tuple[str, bool], pandas: pd.Series | pd.DataFrame
     ) -> None:
+        _invalidate_metadata()
         overwrite = False
         if isinstance(key, tuple):
             if (
@@ -1040,6 +1064,7 @@ class Db:
         batch.execute()
 
     def __delitem__(self, key: str) -> None:
+        _invalidate_metadata()
         records = self._metadata_records(key)
         connection = self.connection
         native = _native_store(connection, ('batch', 'delete', 'set_members_by_prefix'))
@@ -1183,7 +1208,29 @@ def _prefetch_metadata(db: Db, keys: list[str]) -> list[list[Metadata]] | None:
         connection, (RedisConnection, SQLiteConnection)
     ):
         return None
-    prefixes, queries, responses = _native_metadata_query(connection, keys)
-    return _native.metadata_select(
-        keys, queries, prefixes, responses, Metadata._from_native, False, True
-    )
+    return _read_metadata(db, connection, keys, allow_missing=True)
+
+
+def _read_metadata(
+    db: Db,
+    connection: RedisConnection | SQLiteConnection,
+    keys: list[str],
+    *,
+    allow_missing: bool,
+) -> list[list[Metadata]]:
+    scopes = _metadata_caches.get()
+    cache = scopes[-1] if scopes else None
+    missing = keys
+    if cache is not None:
+        missing = list(dict.fromkeys(key for key in keys if (db, key) not in cache))
+    if cache is None or missing:
+        prefixes, queries, responses = _native_metadata_query(connection, missing)
+        results = _native.metadata_select(
+            missing, queries, prefixes, responses, Metadata._from_native, False, allow_missing
+        )
+        if cache is None:
+            return results
+        for key, columns in zip(missing, results):
+            if columns:
+                cache[db, key] = columns
+    return [list(cache.get((db, key), ())) for key in keys]

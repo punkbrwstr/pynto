@@ -708,6 +708,76 @@ class TestNativeDatabase(unittest.TestCase):
         self.addCleanup(self.connection.close)
         self.addCleanup(client_patch.stop)
 
+    def test_metadata_cache_batches_misses_and_expires_on_exception(self):
+        frame = pd.DataFrame({'a': [1., 2.]}, index=Periodicity.B[:2].to_index())
+        self.client['first'] = frame
+        self.client['second'] = frame * 2
+        with patch.object(
+            database, '_native_metadata_query', wraps=database._native_metadata_query
+        ) as query:
+            with self.assertRaisesRegex(RuntimeError, 'done'), pt.metadata_cache():
+                self.assertEqual(pt.load('first').columns, ['a'])
+                result = self.client.get_metadata_many(['second', 'first', 'second'])
+                self.assertEqual([r[0].key for r in result], ['second', 'first', 'second'])
+                self.assertEqual(query.call_args.args[1], ['second'])
+                result[0].clear()
+                self.assertEqual(pt.load('second').columns, ['a'])
+                pd.testing.assert_frame_equal(pt.load('first').all, frame)
+                self.assertEqual(query.call_count, 2)
+                raise RuntimeError('done')
+            self.client.get_metadata('first')
+            self.assertEqual(query.call_count, 3)
+
+    def test_metadata_cache_respects_writes_and_missing_keys(self):
+        frame = pd.DataFrame({'a': [1., 2.]}, index=Periodicity.B[:2].to_index())
+        self.client['frame'] = frame
+        with pt.metadata_cache():
+            word = pt.load('frame')
+            self.assertEqual(word.columns, ['a'])
+            with pt.metadata_cache():
+                self.client['frame', True] = frame.rename(columns={'a': 'b'})
+            self.assertEqual(word.columns, ['b'])
+            del self.client['frame']
+            with self.assertRaises(KeyError):
+                word.build_stack()
+            with self.assertRaises(KeyError):
+                self.client.get_metadata('frame')
+
+    def test_early_keep_preserves_headers_selection_and_cached_metadata(self):
+        frame = pd.DataFrame(
+            [[1., 2., 3.], [4., 5., 6.]],
+            columns=['aa', 'b', 'ab'], index=Periodicity.B[:2].to_index()
+        )
+        self.client['frame'] = frame
+        with pt.metadata_cache():
+            word = pt.load('frame') + pt.keep.cols['^a.']
+            self.assertEqual(
+                len(_engine.prefetch_saved(self.client, word.prev)['frame']), 2
+            )
+            pd.testing.assert_frame_equal(word.all, frame[['aa', 'ab']])
+            self.assertEqual(pt.load('frame').columns, ['aa', 'b', 'ab'])
+            self.assertEqual((pt.load('frame') + pt.keep.cols['missing']).columns, [])
+            self.assertEqual(
+                (pt.load('frame') + pt.keep.cols[['b', 'a', 'b']]).columns,
+                ['b', 'aa', 'ab', 'b'],
+            )
+            self.assertEqual((pt.c(1) + pt.hset('ax') + word).columns, ['ax', 'aa', 'ab'])
+            self.assertEqual(
+                (pt.load('frame') + pt.load('frame') + pt.keep.cols['aa']).columns,
+                ['aa', 'aa'],
+            )
+
+    def test_early_keep_matches_composite_headers(self):
+        dates = Periodicity.B[:2].to_index()
+        frame = pd.DataFrame(
+            {'cost': [1., 2., 3., 4.], 'price': [5., 6., 7., 8.]},
+            index=pd.MultiIndex.from_product([dates, ['A', 'B']]),
+        )
+        self.client['portfolio'] = frame
+        word = pt.load('portfolio') + pt.keep.cols[r'price\$B$']
+        self.assertEqual(word.columns, ['price$B'])
+        np.testing.assert_array_equal(word.values[:], [[6.], [8.]])
+
     def test_compiled_rows_reuse_stack_but_read_current_values(self):
         frame = pd.DataFrame({'a': [1., 2., 3.]}, index=Periodicity.B[:3].to_index())
         self.client['series'] = frame

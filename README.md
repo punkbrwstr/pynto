@@ -211,9 +211,23 @@ internal transfers are not zero-copy. `connection.stats()` reports commands,
 batches, received bytes, I/O time, connections, write/result copies, and borrowed
 result bytes; these counters do not count every library or pandas allocation.
 
-Saved-key metadata prefetch does not cross arbitrary Word/header callbacks.
-Callbacks may replace stored data or UUIDs, so reusing earlier metadata there
-would be incorrect. There is no persistent metadata cache.
+By default saved-key metadata prefetch stops at Word and header callbacks.
+For a short read operation such as building a report, use an explicit scope
+to share metadata across evaluations of different expressions.
+
+```python
+with pt.metadata_cache():
+    prices = pt.load('prices')
+    returns = (prices + pt.rret.cols[:]).all
+    volatility = (prices + pt.rstd(20).cols[:]).all
+```
+
+The native Redis and SQLite paths reuse column descriptions for the same
+database and key. Every evaluation reads numerical values again. Pynto
+assignments, deletes, copies and syncs invalidate the current caches. Changes
+from other processes or raw database commands can leave stale column IDs or
+date bounds until the scope ends. Keep scopes short and treat metadata as
+read-only. A compiled evaluator retains its own stack beyond the scope.
 
 **AWS support is removed:** S3, DynamoDB, SQS, their selectors/copy helpers, AWS
 environment selection, and boto3/botocore dependencies are gone. Explicit removed
