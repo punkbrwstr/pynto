@@ -4,6 +4,12 @@
 #include <math.h>
 #include <stdlib.h>
 
+/* The executor observes FP flags. Clang must not speculate arithmetic
+   from inactive branches (e.g. squaring a large value during cmin). */
+#if defined(__clang__)
+#pragma STDC FENV_ACCESS ON
+#endif
+
 static const char *op_names[] = {
     "id", "add", "sub", "mul", "div", "pow", "mod",
     "avg", "std", "var", "min", "max", "med",
